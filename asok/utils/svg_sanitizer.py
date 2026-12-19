@@ -13,6 +13,8 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Optional
 
+from .html_sanitizer import remove_delimited
+
 # SVG namespace
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 XLINK_NAMESPACE = "http://www.w3.org/1999/xlink"
@@ -181,6 +183,17 @@ SAFE_SVG_ATTRIBUTES = {
     "maskContentUnits",
 }
 
+# Attributes are compared in lowercase (viewBox, gradientUnits, attributeName...)
+_SAFE_SVG_ATTRIBUTES_LOWER = frozenset(a.lower() for a in SAFE_SVG_ATTRIBUTES)
+
+# Markup dropped before parsing, as (opener, closer)
+_SVG_STRIPPED_MARKUP = (
+    (re.compile(r"<\?xml"), "?>"),
+    (re.compile(r"<!DOCTYPE", re.IGNORECASE), ">"),
+    (re.compile(r"<!ENTITY", re.IGNORECASE), ">"),
+    (re.compile(r"<!--"), "-->"),
+)
+
 # Regex to detect event handlers
 EVENT_HANDLER_PATTERN = re.compile(r"^on[a-z]+$", re.IGNORECASE)
 
@@ -201,10 +214,8 @@ def _decode_svg_bytes(svg_content: bytes) -> str:
 
 def _parse_svg_string(svg_string: str) -> ET.Element:
     # SECURITY: Remove XML processing instructions and DOCTYPE (can be used for XXE attacks)
-    svg_string = re.sub(r"<\?xml[^>]*\?>", "", svg_string)
-    svg_string = re.sub(r"<!DOCTYPE[^>]*>", "", svg_string, flags=re.IGNORECASE)
-    svg_string = re.sub(r"<!ENTITY[^>]*>", "", svg_string, flags=re.IGNORECASE)
-    svg_string = re.sub(r"<!--.*?-->", "", svg_string, flags=re.DOTALL)
+    for opener, closer in _SVG_STRIPPED_MARKUP:
+        svg_string = remove_delimited(svg_string, opener, closer)
     # SECURITY: fail closed if any DTD/entity declaration survived the strip above
     # (e.g. a crafted DOCTYPE with a '>' inside a quoted internal subset). Blocks
     # billion-laughs / entity-based XXE before the parser ever sees it.
@@ -313,8 +324,9 @@ def _sanitize_element(element: ET.Element) -> None:
 def _is_unsafe_svg_anim_target(attr_lower: str, attr_value: str) -> bool:
     if attr_lower != "attributename":
         return False
-    target = attr_value.strip().lower()
-    return target in ("href", "xlink:href", "src") or target.startswith("on")
+    # Any prefix can be bound to the xlink namespace: compare the local name.
+    target = attr_value.strip().lower().rsplit(":", 1)[-1]
+    return target in ("href", "src") or target.startswith("on")
 
 
 def _is_dangerous_attribute_svg(attr_name_clean: str, attr_value: str) -> bool:
@@ -322,7 +334,7 @@ def _is_dangerous_attribute_svg(attr_name_clean: str, attr_value: str) -> bool:
         return True
 
     attr_lower = attr_name_clean.lower()
-    if attr_lower not in SAFE_SVG_ATTRIBUTES:
+    if attr_lower not in _SAFE_SVG_ATTRIBUTES_LOWER:
         return True
 
     if _is_unsafe_svg_anim_target(attr_lower, attr_value):

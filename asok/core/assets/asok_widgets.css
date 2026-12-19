@@ -54,9 +54,15 @@
   width: 100%;
   padding: 0.5rem;
   border: none;
-  outline: none;
   background: transparent;
   font-size: 0.9rem
+}
+
+.asok-dropdown-search input:focus-visible,
+.asok-search-input:focus-visible,
+.asok-filter-select:focus-visible {
+  outline: 2px solid var(--asok-accent, #3b82f6);
+  outline-offset: -2px
 }
 
 .asok-dropdown-items {
@@ -211,7 +217,6 @@
   border: 1px solid var(--asok-border, #d1d5db);
   border-radius: 8px;
   font-size: 0.9rem;
-  outline: none;
   background: #fff
 }
 
@@ -370,4 +375,12 @@
 
 .asok-toggle input:checked+.asok-toggle-slider::before {
   transform: translateX(22px);
+}
+
+/* Reduced motion: keep the fades, drop the movement. */
+@media (prefers-reduced-motion: reduce) {
+  .asok-dropdown-arrow,
+  .asok-toggle-slider::before {
+    transition: none;
+  }
 }

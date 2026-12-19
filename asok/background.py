@@ -19,6 +19,8 @@ _lock = threading.Lock()
 _LOCAL_LOCK = threading.Lock()
 _LOCAL_DLQ: List[Dict[str, Any]] = []
 _LOCAL_JOBS: List[Dict[str, Any]] = []
+# Entries kept in each of the two lists above, so they cannot grow forever.
+_LOCAL_HISTORY_MAX = 1000
 
 
 def _get_executor() -> ThreadPoolExecutor:
@@ -58,6 +60,24 @@ def _sign_job_payload(payload: str) -> str:
             "Set the SECRET_KEY environment variable."
         )
     return hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
+
+
+def _seal_job(job: dict) -> str:
+    """Serialize a job together with its signature."""
+    job_json = json.dumps(job, sort_keys=True)
+    return json.dumps({"v": 1, "job": job_json, "sig": _sign_job_payload(job_json)})
+
+
+def _is_sealed_job(raw: Any) -> bool:
+    """Check that a raw Redis entry was written by a holder of SECRET_KEY."""
+    import hmac
+
+    try:
+        envelope = json.loads(raw)
+        expected = _sign_job_payload(envelope["job"])
+        return hmac.compare_digest(envelope["sig"], expected)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def _validate_function_for_redis(fn: Callable) -> None:
@@ -116,8 +136,7 @@ def _background_redis(
     job_id = str(uuid.uuid4())
     job = _build_job_dict(job_id, fn, args, kwargs, queue, retries, backoff)
 
-    job_json = json.dumps(job, sort_keys=True)
-    envelope = json.dumps({"v": 1, "job": job_json, "sig": _sign_job_payload(job_json)})
+    envelope = _seal_job(job)
     client = _get_redis_client()
 
     status_data = {
@@ -156,6 +175,7 @@ def _record_local_job(
                 "ts": time.time(),
             }
             _LOCAL_JOBS.append(entry)
+            del _LOCAL_JOBS[:-_LOCAL_HISTORY_MAX]
 
 
 def _push_local_dlq(job: dict, error_msg: str) -> None:
@@ -164,6 +184,7 @@ def _push_local_dlq(job: dict, error_msg: str) -> None:
         job_copy["failed_at"] = time.time()
         job_copy["error"] = error_msg
         _LOCAL_DLQ.insert(0, job_copy)
+        del _LOCAL_DLQ[_LOCAL_HISTORY_MAX:]
 
 
 def _execute_local_attempt(
@@ -363,6 +384,18 @@ def _safe_redis_zcard(client: Any, key: str) -> int:
         return 0
 
 
+def get_queue_status() -> str:
+    """``local`` (no queue), ``ok`` or ``unavailable`` when Redis does not answer."""
+    if not _is_redis_backend():
+        return "local"
+    try:
+        _get_redis_client().ping()
+        return "ok"
+    except Exception as e:
+        logger.error("The task queue is unavailable: %s", e)
+        return "unavailable"
+
+
 def get_queue_counts() -> Dict[str, int]:
     """Return a dictionary of task counts across all known queues."""
     if _is_redis_backend():
@@ -384,13 +417,16 @@ def get_queue_counts() -> Dict[str, int]:
 def _requeue_redis_job(client: Any, job: dict) -> None:
     queue = job.get("queue", "default")
     queue_key = "asok:queue" if queue == "default" else f"asok:queue:{queue}"
-    job_json = json.dumps(job, sort_keys=True)
-    envelope = json.dumps({"v": 1, "job": job_json, "sig": _sign_job_payload(job_json)})
-    client.lpush(queue_key, envelope)
+    client.lpush(queue_key, _seal_job(job))
 
 
 def _redis_retry_one_match(client: Any, raw: Any, job: dict, job_id: str) -> bool:
     if str(job.get("id")) == job_id:
+        # SECURITY: retrying signs the job again. Without this check, write access
+        # to Redis alone would be enough to get any function run by the worker.
+        if not _is_sealed_job(raw):
+            logger.error("Refused to retry DLQ job %s: invalid signature", job_id)
+            return False
         client.lrem("asok:dlq", 1, raw)
         job["retry_count"] = 0
         job.pop("failed_at", None)

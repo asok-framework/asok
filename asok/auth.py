@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from .exceptions import AsokException
 from .mail import Mail
+from .orm.tenant import get_tenant_key
 
 if TYPE_CHECKING:
     from asok.request import Request
@@ -502,6 +503,9 @@ class BearerToken:
             _warn_permanent_bearer_token(request)
         exp = int(time.time() + expires_in) if expires_in else 0
         payload = f"bearer|{user_id}|{exp}"
+        tenant = get_tenant_key()
+        if tenant:
+            payload += f"|{tenant}"
         return request._sign(payload)
 
     @staticmethod
@@ -511,15 +515,23 @@ class BearerToken:
         return payload[len("bearer|") :] if payload.startswith("bearer|") else payload
 
     @staticmethod
-    def _parse_payload(payload: str) -> tuple[Optional[str], int]:
+    def _parse_payload(payload: str) -> tuple[Optional[str], int, Optional[str]]:
         clean = BearerToken._strip_bearer_prefix(payload)
         if not clean:
-            return None, 0
+            return None, 0, None
+        user_id, exp_str, *rest = clean.split("|", 2)
         try:
-            user_id, exp_str = clean.split("|", 1)
-            return user_id, int(exp_str)
+            return user_id, int(exp_str), rest[0] if rest else None
         except ValueError:
-            return None, 0
+            return None, 0, None
+
+    @staticmethod
+    def _is_tenant_allowed(request: Request, tenant: Optional[str]) -> bool:
+        # SECURITY: a user id only means something inside its own tenant.
+        app = request.environ.get("asok.app")
+        if (getattr(app, "config", None) or {}).get("TENANT_SHARED_SESSIONS"):
+            return True
+        return tenant == get_tenant_key()
 
     @staticmethod
     def verify(request: Request, token: str) -> Optional[str]:
@@ -527,19 +539,13 @@ class BearerToken:
         payload = request._unsign(token)
         if not payload:
             return None
-        user_id, exp = BearerToken._parse_payload(payload)
-        if not user_id:
+        user_id, exp, tenant = BearerToken._parse_payload(payload)
+        if not user_id or not BearerToken._is_tenant_allowed(request, tenant):
             return None
 
-        current_time = int(time.time())
+        return None if BearerToken._is_expired(exp) else user_id
 
-        # SECURITY: Fixed expiration logic (was allowing exp==0 without validation)
-        # exp == 0 means permanent token (should be avoided in production)
-        # exp > 0 and exp <= now means expired
-        # exp > 0 and exp > now means valid
-        is_expired = exp > 0 and exp <= current_time
-
-        if is_expired:
-            return None
-
-        return user_id
+    @staticmethod
+    def _is_expired(exp: int) -> bool:
+        # exp == 0 means a permanent token (should be avoided in production)
+        return 0 < exp <= int(time.time())

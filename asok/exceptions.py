@@ -23,7 +23,15 @@ class AbortException(AsokException):
 
 
 def redirect(url: str, status: int = 302) -> None:
-    """Abort request execution and redirect to the specified URL."""
+    """Abort request execution and redirect to the specified URL.
+
+    SECURITY: ``//host`` and ``/\\host`` look like paths of this site, but browsers
+    read them as another one. They only come from a forged ``next`` parameter.
+    """
+    from .utils.security import is_safe_url
+
+    if url.startswith(("/", "\\")) and not is_safe_url(url):
+        raise ValueError(f"Potentially unsafe redirect blocked: {url!r}")
     raise RedirectException(url, status=status)
 
 

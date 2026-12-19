@@ -4,7 +4,9 @@ import logging
 import os
 import socket
 import struct
-from typing import Any, Optional
+from array import array
+from bisect import bisect_right
+from typing import Any, Iterator, Optional
 
 logger = logging.getLogger("asok.utils.geo")
 
@@ -17,10 +19,14 @@ class IPLocation:
     """
 
     _instance: Optional[IPLocation] = None
-    _data: list[tuple[int, int, dict[str, Any]]] = []
-    _loaded: bool = False
 
     def __init__(self, db_path: Optional[str] = None):
+        # Each worker holds its own copy: plain integers, and one shared dict per
+        # place, instead of several objects per line.
+        self._starts = array("Q")
+        self._ends = array("Q")
+        self._places: list[dict[str, Any]] = []
+        self._loaded = False
         self.db_path = db_path or os.path.join(os.getcwd(), ".asok", "geo.csv")
 
     @classmethod
@@ -67,20 +73,30 @@ class IPLocation:
         except ValueError:
             return None
 
-    def _read_and_parse_csv(self) -> None:
-        line_count = 0
+    def _iter_csv_rows(self) -> Iterator[tuple[int, int, dict[str, Any]]]:
         max_lines = 1_000_000
         with open(self.db_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line_count += 1
+            for line_count, line in enumerate(f, start=1):
                 if line_count > max_lines:
                     logger.warning(
                         f"GeoIP database has too many lines (>{max_lines}), truncating"
                     )
-                    break
+                    return
                 parsed = self._parse_csv_line(line)
                 if parsed is not None:
-                    self._data.append(parsed)
+                    yield parsed
+
+    def _read_and_parse_csv(self) -> None:
+        known: dict[tuple, dict[str, Any]] = {}
+        rows = [
+            (start, end, known.setdefault(tuple(info.values()), info))
+            for start, end, info in self._iter_csv_rows()
+        ]
+        # Sorted for the binary search
+        rows.sort(key=lambda row: row[0])
+        self._starts = array("Q", (row[0] for row in rows))
+        self._ends = array("Q", (row[1] for row in rows))
+        self._places = [row[2] for row in rows]
 
     def _load_data(self) -> None:
         """Load and parse the local CSV database if it exists.
@@ -96,27 +112,15 @@ class IPLocation:
 
         try:
             self._read_and_parse_csv()
-            # Ensure data is sorted for binary search
-            self._data.sort(key=lambda x: x[0])
         except Exception as e:
             logger.warning(f"Failed to load GeoIP database: {e}", exc_info=True)
 
         self._loaded = True
 
     def _binary_search_ip(self, ip_int: int) -> dict[str, Any]:
-        low = 0
-        high = len(self._data) - 1
-
-        while low <= high:
-            mid = (low + high) // 2
-            start, end, info = self._data[mid]
-
-            if start <= ip_int <= end:
-                return info
-            if ip_int < start:
-                high = mid - 1
-            else:
-                low = mid + 1
+        index = bisect_right(self._starts, ip_int) - 1
+        if index >= 0 and ip_int <= self._ends[index]:
+            return dict(self._places[index])
         return {}
 
     def lookup(self, ip: str) -> dict[str, Any]:
@@ -124,7 +128,7 @@ class IPLocation:
         self._load_data()
 
         default_res = {"city": "Unknown", "country": "Unknown", "lat": 0.0, "lon": 0.0}
-        if not self._data:
+        if not self._starts:
             return default_res
 
         ip_int = self._ip_to_int(ip)

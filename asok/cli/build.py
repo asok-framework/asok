@@ -25,11 +25,15 @@ _DEFAULT_IGNORE = (
     ".asok",
     ".git",
     ".env",
+    ".env.*",
     "__pycache__",
     "*.pyc",
     ".DS_Store",
     "tests",
 )
+
+
+_BUILD_MARKER = ".asok-build"
 
 
 def run_build(
@@ -40,8 +44,9 @@ def run_build(
 ) -> None:
     """Generate a production-ready optimized distribution."""
     Style.heading("BUILDING PRODUCTION DISTRIBUTION")
-    app_name = output or "dist"
+    app_name = os.path.normpath(output or "dist")
     build_root = os.path.join(root, app_name)
+    _check_output_dir(root, build_root)
     _clone_project_tree(root, build_root, app_name, with_db)
     _precompile_directives_stage(build_root)
     _tailwind_stage(root, build_root)
@@ -58,18 +63,44 @@ def run_build(
 # ── 0. Clone project ────────────────────────────────────────────────
 
 
+def _check_output_dir(root: str, build_root: str) -> None:
+    """Refuse an output folder whose deletion would destroy the project.
+
+    The folder is emptied before each build, so it must be inside the project
+    and, if it already exists, be empty or come from a previous build.
+    """
+    real_root, target = os.path.realpath(root), os.path.realpath(build_root)
+    if not target.startswith(real_root + os.sep):
+        raise SystemExit("Build aborted: --output must be a folder inside the project.")
+    if os.path.lexists(build_root) and not _is_disposable_dir(build_root):
+        raise SystemExit(
+            f"Build aborted: '{build_root}' exists and is not a previous build. "
+            "Choose another --output, or delete it yourself."
+        )
+
+
+def _is_disposable_dir(path: str) -> bool:
+    if os.path.islink(path) or not os.path.isdir(path):
+        return False
+    content = os.listdir(path)
+    return not content or _BUILD_MARKER in content or ".env.production" in content
+
+
 def _clone_project_tree(
     root: str, build_root: str, app_name: str, with_db: bool
 ) -> None:
     if os.path.exists(build_root):
         shutil.rmtree(build_root)
     os.makedirs(build_root)
+    # Written first, so that an interrupted build can be replaced by the next one.
+    with open(os.path.join(build_root, _BUILD_MARKER), "w"):
+        pass
     Style.info(f"Cloning project to {Style.BOLD}{app_name}/{Style.RESET}...")
     ignore_list = list(_DEFAULT_IGNORE)
     if not with_db:
         ignore_list.append("db.sqlite3*")
-    if app_name not in ignore_list:
-        ignore_list.append(app_name)
+    # ignore_patterns() matches base names, so a nested output needs its last part.
+    ignore_list.append(os.path.basename(app_name))
     shutil.copytree(
         root,
         build_root,
@@ -445,8 +476,7 @@ def _optimize_images_in_dir(r: str, files, is_image, optimize_image) -> int:
 
 def _optimize_one_image(path: str, optimize_image) -> bool:
     try:
-        optimize_image(path, keep_original=False)
-        return True
+        return bool(optimize_image(path, keep_original=False))
     except Exception:
         return False
 
@@ -458,7 +488,9 @@ def _write_production_env(build_root: str) -> None:
     import secrets
 
     env_prod = os.path.join(build_root, ".env.production")
-    with open(env_prod, "w") as f:
+    # Holds the SECRET_KEY: readable by its owner only.
+    fd = os.open(env_prod, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
         f.write("DEBUG=false\n")
         f.write("ASOK_BUILD=true\n")
         f.write(f"SECRET_KEY={secrets.token_urlsafe(48)}\n")

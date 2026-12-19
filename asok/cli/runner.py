@@ -8,6 +8,7 @@ import unittest
 from typing import Any
 
 from ..orm import MODELS_REGISTRY, Model
+from ..utils.env import strip_quotes
 from .style import Style
 
 
@@ -117,7 +118,7 @@ def _parse_env_line(line: str) -> None:
         return
     k, v = stripped.split("=", 1)
     if _is_valid_env_key(k.strip()):
-        os.environ[k.strip()] = v.strip()[:10_000]
+        os.environ[k.strip()] = strip_quotes(v.strip())[:10_000]
 
 
 def _load_env() -> None:

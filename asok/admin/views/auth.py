@@ -66,7 +66,6 @@ class AuthViewsMixin:
         return self._render(request, "login.html", form=form)
 
     def _handle_login_success(self, request: Any, user: Any) -> None:
-        self._login_rate_reset(request)
         _, totp_enabled = self._get_user_2fa(user.id)
         if totp_enabled:
             # Demote to a pending-2FA state
@@ -77,6 +76,10 @@ class AuthViewsMixin:
             except Exception:
                 pass
             raise RedirectException(self.prefix + "/2fa")
+        # SECURITY: reset only once login is complete. Doing it before the 2FA
+        # step let an attacker who knows the password clear the counter at will
+        # and brute-force the 6-digit code.
+        self._login_rate_reset(request)
         # Note: request.authenticate() already called request.login(user)
         # SECURITY: Regenerate session after successful login to prevent session fixation
         request.session_regenerate()
@@ -212,6 +215,7 @@ class AuthViewsMixin:
         self, request: Any, user: Any, used_backup: bool
     ) -> None:
         self._login_rate_reset(request)
+        self._login_rate_reset(request, key=self._twofa_rate_key(user))
         try:
             request.session.pop("pending_2fa_uid", None)
         except Exception:
@@ -244,8 +248,20 @@ class AuthViewsMixin:
         )
         raise RedirectException(self.prefix)
 
+    @staticmethod
+    def _twofa_rate_key(user: Any) -> str:
+        return f"2fa:{user.id}"
+
+    def _twofa_rate_check(self, request: Any, user: Any) -> tuple[bool, int]:
+        """Both limits apply: per IP, and per account (many IPs, one target)."""
+        allowed, remaining = self._login_rate_check(request)
+        if not allowed:
+            return allowed, remaining
+        return self._login_rate_check(request, key=self._twofa_rate_key(user))
+
     def _handle_failed_2fa_login(self, request: Any, user: Any) -> None:
         self._login_rate_record_failure(request)
+        self._login_rate_record_failure(request, key=self._twofa_rate_key(user))
         self._log(
             request,
             "login_2fa_failed",
@@ -275,7 +291,7 @@ class AuthViewsMixin:
         )
         if request.method == "POST":
             if form.validate():
-                allowed, remaining = self._login_rate_check(request)
+                allowed, remaining = self._twofa_rate_check(request, user)
                 if not allowed:
                     return self._handle_2fa_rate_limit(request, remaining, form)
                 code_valid, used_backup = self._verify_2fa_code(user, form.code.value)

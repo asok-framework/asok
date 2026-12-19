@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Iterator, Optional
 
-from ._preprocess_helpers import find_block_close
+from ._preprocess_helpers import bind_macros, find_block_close
 from .compiler import _compile_and_run
 from .preprocessor import _RE_BLOCK_CLOSE, _RE_BLOCK_OPEN, _preprocess
 
@@ -41,6 +41,15 @@ def _resolve_debug_uncached(req: Any) -> bool:
     return debug
 
 
+def _unbound_macros(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Return the macros added to the context, detached from this request.
+
+    SECURITY: the result is kept in memory and shared by every visitor.
+    """
+    added = {k: v for k, v in after.items() if before.get(k) is not v}
+    return bind_macros(added, None)
+
+
 def _get_preprocessed_template(
     template_string: str,
     context: dict[str, Any],
@@ -52,10 +61,10 @@ def _get_preprocessed_template(
     cache_key = (hash(template_string), strip_blocks, inject_markers)
     if not is_debug and cache_key in _preprocessed_cache:
         preprocessed, macros, md5_key = _preprocessed_cache[cache_key]
-        context.update(macros)
+        context.update(bind_macros(macros, context))
         return preprocessed, md5_key
 
-    keys_before = set(context.keys())
+    before = dict(context)
     preprocessed = _preprocess(
         template_string,
         context,
@@ -65,7 +74,7 @@ def _get_preprocessed_template(
     )
     md5_key = None
     if not is_debug:
-        added_macros = {k: context[k] for k in set(context.keys()) - keys_before}
+        added_macros = _unbound_macros(before, context)
         md5_key = hashlib.md5(preprocessed.encode(), usedforsecurity=False).hexdigest()
         _preprocessed_cache[cache_key] = (preprocessed, added_macros, md5_key)
     return preprocessed, md5_key

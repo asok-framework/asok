@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import enum
 import html
 import importlib.util
 import logging
@@ -13,6 +14,7 @@ from ..cache import default_cache
 from ..exceptions import RedirectException
 from ..forms import Form
 from ..orm import MODELS_REGISTRY, ModelError, Relation
+from ..orm.utils import LIKE_ESCAPE_CLAUSE, escape_like
 from ..templates import SafeString, render_block_string, render_template_string
 from .access_rules import resolve_owner_field, user_is_own_scoped
 from .forms import FormMixin
@@ -901,49 +903,28 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
             self.t(request, msg),
         )
 
-    def _is_proxy_trusted(self, remote_addr: str, trusted_proxies: Any) -> bool:
-        if trusted_proxies == "*":
-            return True
-        if isinstance(trusted_proxies, (list, tuple)):
-            return remote_addr in trusted_proxies
-        return False
-
     def _client_ip(self, request: Any) -> str:
-        """Get client IP, respecting TRUSTED_PROXIES configuration.
-
-        SECURITY: Only trust X-Forwarded-For if TRUSTED_PROXIES is configured,
-        otherwise an attacker can spoof their IP to bypass rate limiting.
-        """
-        trusted_proxies = self.app.config.get("TRUSTED_PROXIES")
-        if trusted_proxies:
-            forwarded = request.environ.get("HTTP_X_FORWARDED_FOR", "")
-            remote_addr = request.environ.get("REMOTE_ADDR", "")
-            if forwarded and self._is_proxy_trusted(remote_addr, trusted_proxies):
-                return forwarded.split(",")[-1].strip()
-        return request.environ.get("REMOTE_ADDR", "unknown")
+        """Client IP used for login rate limiting, TRUSTED_PROXIES included."""
+        return request.ip or "unknown"
 
     def _login_rate_key(self, request: Any) -> str:
-        """Generate rate limit key combining IP and User-Agent.
+        """Rate limit key: the client IP alone.
 
-        SECURITY: Combining multiple request attributes makes rate limit
-        bypass via proxy/VPN more difficult.
+        SECURITY: never mix in a header the client controls. With the User-Agent
+        in the key, changing it on each request gave a fresh counter every time.
         """
-        import hashlib
+        return self._client_ip(request)
 
-        ip = self._client_ip(request)
-        user_agent = request.environ.get("HTTP_USER_AGENT", "unknown")
-        # Hash to avoid storing long user agents
-        ua_hash = hashlib.sha256(user_agent.encode()).hexdigest()[:16]
-        return f"{ip}:{ua_hash}"
-
-    def _login_rate_check(self, request: Any) -> tuple[bool, int]:
+    def _login_rate_check(
+        self, request: Any, key: str | None = None
+    ) -> tuple[bool, int]:
         """Return (allowed, remaining_seconds). Read-only check; failures
         are recorded separately via _login_rate_record_failure().
         """
         if self._login_limit_max is None:
             return True, 0
         now = time.time()
-        base_key = self._login_rate_key(request)
+        base_key = key or self._login_rate_key(request)
         count_key = f"admin_login_count:{base_key}"
         reset_key = f"admin_login_reset:{base_key}"
 
@@ -959,12 +940,12 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
         allowed = count < self._login_limit_max
         return allowed, remaining
 
-    def _login_rate_record_failure(self, request: Any) -> None:
-        """Increment the failure counter for this IP + User-Agent."""
+    def _login_rate_record_failure(self, request: Any, key: str | None = None) -> None:
+        """Increment the failure counter for this IP (or an explicit key)."""
         if self._login_limit_max is None:
             return
         now = time.time()
-        base_key = self._login_rate_key(request)
+        base_key = key or self._login_rate_key(request)
         count_key = f"admin_login_count:{base_key}"
         reset_key = f"admin_login_reset:{base_key}"
 
@@ -976,10 +957,10 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
         ttl = max(1, int(reset_ts - now))
         default_cache.incr(count_key, amount=1, ttl=ttl)
 
-    def _login_rate_reset(self, request: Any) -> None:
+    def _login_rate_reset(self, request: Any, key: str | None = None) -> None:
         if self._login_limit_max is None:
             return
-        base_key = self._login_rate_key(request)
+        base_key = key or self._login_rate_key(request)
         default_cache.forget(f"admin_login_count:{base_key}")
         default_cache.forget(f"admin_login_reset:{base_key}")
 
@@ -1102,8 +1083,9 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
             me.save()
         except ModelError as e:
             return str(e)
-        except Exception as e:
-            return f"Server crash: {str(e)}"
+        except Exception:
+            logger.exception("Profile update failed for user #%s", me.id)
+            return self.t(request, "An unexpected error occurred. See the server logs.")
         self._log_me_update(request, me, auth_name, changed)
         request.flash("success", self.t(request, "Profile updated"))
         raise RedirectException(self.prefix + "/me")
@@ -1143,9 +1125,18 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
 
     def _validate_me_password_change(self, form: Any, me: Any, changed: dict) -> None:
         cur, new, conf = Admin._get_password_fields(form)
-        if not cur and not new and not conf:
-            return
-        self._apply_password_change_if_valid(form, me, changed, cur, new, conf)
+        if new or conf:
+            self._apply_password_change_if_valid(form, me, changed, cur, new, conf)
+        elif "email" in changed and "password" in me._fields:
+            Admin._require_current_password(form, me, cur)
+
+    @staticmethod
+    def _require_current_password(form: Any, me: Any, cur: str) -> None:
+        """SECURITY: the email receives reset links, so changing it is as
+        sensitive as changing the password."""
+        target, msg = Admin._password_change_basic_error(me, "password", cur)
+        if target:
+            form._fields[target]._error = msg
 
     @staticmethod
     def _password_change_basic_error(
@@ -1255,13 +1246,16 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
         if not User:
             return {}
         try:
-            users = User.where("id", "in", Admin._clean_user_ids(user_ids)).get()
+            users = (
+                User.query().where_in("id", Admin._clean_user_ids(user_ids)).get()
+            )
             out = {}
             for u in users:
                 out[str(u.id)] = u
                 out[int(u.id)] = u
             return out
         except Exception:
+            logger.exception("Loading the owners of the active sessions failed")
             return {}
 
     @staticmethod
@@ -1302,10 +1296,12 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
     @staticmethod
     def _resolve_geo_location(ip: str) -> str:
         try:
-            from ..utils.geo import IPLocation
+            from ..utils.geo import Countries, IPLocation
 
             loc = IPLocation.get_instance().lookup(ip)
-            return Admin._format_city_country(loc.get("city"), loc.get("country"))
+            code = loc.get("country") or ""
+            country = (Countries.get(code) or {}).get("name", code)
+            return Admin._format_city_country(loc.get("city"), country)
         except Exception:
             return "Localisation inconnue"
 
@@ -1814,8 +1810,8 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
         placeholders = []
         for f in searchable:
             if model._valid_column(f):
-                placeholders.append(f"{f} LIKE ?")
-                query._args.append(f"%{q}%")
+                placeholders.append(f"{f} LIKE ?{LIKE_ESCAPE_CLAUSE}")
+                query._args.append(f"%{escape_like(q)}%")
         return placeholders
 
     @staticmethod
@@ -1829,7 +1825,7 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
         model = entry["model"]
         query = model.query()
         if request is not None:
-            self._apply_admin_scope(request, query, entry)
+            query = self._apply_admin_scope(request, query, entry)
         placeholders = self._build_search_placeholders(
             model, entry["searchable"], q, query
         )
@@ -2171,14 +2167,20 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
         try:
             data = json.loads(trash_item.data or "{}")
             restore_data = self._clean_restore_data(Model, data)
-            Model.create(**restore_data)
+            # The data comes from our own trash: `protected` fields (role
+            # permissions, flags...) come back too, under the id that the other
+            # tables still refer to.
+            Model._recreate(trash_item.object_id, **restore_data)
             trash_item.delete()
             self._log(
                 request, "restore", Model.__name__, entity_id=trash_item.object_id
             )
             request.flash("success", self.t(request, "Restored"))
-        except Exception as e:
+        except ModelError as e:
             request.flash("error", str(e))
+        except Exception:
+            logger.exception("Restoring trash item #%s failed", trash_item.id)
+            request.flash("error", self.t(request, "This record could not be restored."))
 
     def _global_trash_restore(self, request: Any, trash_id: int) -> Any:
         early = self._require_admin_only(request)
@@ -2220,8 +2222,12 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
                 "success",
                 self.t(request, "Trash emptied ({count} items)", count=count),
             )
-        except Exception as e:
-            request.flash("error", str(e))
+        except Exception:
+            logger.exception("Emptying the trash failed")
+            request.flash(
+                "error",
+                self.t(request, "An unexpected error occurred. See the server logs."),
+            )
 
     def _global_trash_empty(self, request: Any) -> Any:
         early = self._require_admin_only(request)
@@ -2410,6 +2416,9 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
         scope = entry.get("scope")
         if scope:
             query = scope(request, query)
+            # SECURITY: conditions added later (the item id, a search...) must
+            # apply to the whole scope, even when the callback used or_where().
+            query._group_wheres()
         return self._apply_owner_scope(request, query, entry)
 
     def _apply_owner_scope(self, request: Any, query: Any, entry: dict) -> Any:
@@ -2457,16 +2466,27 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
             self.t(request, "The requested item does not exist or has been deleted."),
         )
 
+    def _forbid_account_above(self, request: Any):
+        return self._forbid(
+            request, self.t(request, "This account has more rights than yours.")
+        )
+
     def _dispatch_item_post_subaction(
         self, request, entry, item, slug: str, sub: str, obj_id: int
     ):
-        if sub == "delete":
-            return self._handle_admin_delete(request, entry, item, slug, obj_id)
-        if sub == "restore":
-            return self._handle_admin_restore(request, entry, item, slug, obj_id)
-        if sub == "force-delete":
-            return self._handle_admin_force_delete(request, entry, item, slug, obj_id)
-        return _NO_EARLY
+        # Creates a row, so POST only: a GET would let any third-party link do it.
+        if sub == "clone":
+            return self._handle_admin_clone(request, entry, item, slug)
+        handler = {
+            "delete": self._handle_admin_delete,
+            "restore": self._handle_admin_restore,
+            "force-delete": self._handle_admin_force_delete,
+        }.get(sub)
+        if handler is None:
+            return _NO_EARLY
+        if self._is_account_above(request, entry["model"], item):
+            return self._forbid_account_above(request)
+        return handler(request, entry, item, slug, obj_id)
 
     def _dispatch_view_subaction(
         self, request: Any, entry: dict, item: Any, slug: str
@@ -2489,8 +2509,6 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
             return self._dispatch_view_subaction(request, entry, item, slug)
         if sub == "history":
             return self._history(request, entry, item)
-        if sub == "clone":
-            return self._handle_admin_clone(request, entry, item, slug)
         if method == "POST":
             return self._dispatch_item_post_subaction(
                 request, entry, item, slug, sub, obj_id
@@ -2501,12 +2519,26 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
     def _serialize_item_for_trash(item: Any, entry: dict) -> str:
         import json
 
-        data = {k: getattr(item, k, None) for k in entry["model"]._fields}
+        data = {
+            k: Admin._trash_value(item, k, f) for k, f in entry["model"]._fields.items()
+        }
         return json.dumps(data, default=str)
+
+    @staticmethod
+    def _trash_value(item: Any, name: str, field: Any) -> Any:
+        """The stored form of a value: encrypted fields stay encrypted at rest."""
+        val = getattr(item, name, None)
+        if getattr(field, "is_encrypted", False):
+            return item._encrypt_value(val)
+        return getattr(val, "value", val) if isinstance(val, enum.Enum) else val
 
     def _move_to_admin_trash(
         self, request: Any, entry: dict, item: Any, slug: str
-    ) -> None:
+    ) -> bool:
+        """Copy the item to the trash, then delete it.
+
+        Returns False, deleting nothing, when the copy could not be stored.
+        """
         AdminTrash = MODELS_REGISTRY.get("AdminTrash")
         if AdminTrash:
             try:
@@ -2519,12 +2551,18 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
                     deleted_by_id=getattr(getattr(request, "user", None), "id", None),
                 )
             except Exception:
-                pass
+                logger.exception("Trash copy of %s #%s failed", slug, item.id)
+                request.flash(
+                    "error",
+                    self.t(request, "This record could not be moved to the trash."),
+                )
+                return False
         sd_field = entry["model"]._soft_delete_field
         if sd_field:
             item.force_delete()
         else:
             item.delete()
+        return True
 
     def _handle_admin_delete(self, request, entry, item, slug, obj_id):
         if not entry["can_delete"] or not self._can(request, slug, "delete"):
@@ -2534,7 +2572,8 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
                 "error", self.t(request, "You cannot delete your own account.")
             )
             raise RedirectException(self.prefix + "/" + slug)
-        self._move_to_admin_trash(request, entry, item, slug)
+        if not self._move_to_admin_trash(request, entry, item, slug):
+            raise RedirectException(self.prefix + "/" + slug)
         self._log(request, "delete", entry["model"].__name__, entity_id=obj_id)
         request.flash("success", self.t(request, "Moved to trash"))
         raise RedirectException(self.prefix + "/" + slug)
@@ -2563,12 +2602,16 @@ class Admin(RBACMixin, WidgetMixin, LogMixin, FormMixin, ViewsMixin):
     def _handle_item_update_if_allowed(self, request, entry, item, slug: str):
         if not entry["can_edit"] or not self._can(request, slug, "edit"):
             return self._forbid(request, "editing disabled")
+        if self._is_account_above(request, entry["model"], item):
+            return self._forbid_account_above(request)
         return self._update(request, entry, item)
 
     def _dispatch_item_edit_view(self, request, entry, item, slug: str, method: str):
         if method == "POST":
             return self._handle_item_update_if_allowed(request, entry, item, slug)
-        if self._can(request, slug, "edit"):
+        if self._can(request, slug, "edit") and not self._is_account_above(
+            request, entry["model"], item
+        ):
             return self._edit_form(request, entry, item)
         if self._can(request, slug, "view"):
             raise RedirectException(f"{self.prefix}/{slug}/{item.id}/view")

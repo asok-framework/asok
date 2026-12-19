@@ -102,16 +102,14 @@ class RateLimit:
         count_key = f"{key}:count"
         reset_key = f"{key}:reset"
 
-        count = self.storage.get(count_key)
-        if count is None:
+        # SECURITY: increment first. A get-then-set lets concurrent first hits
+        # reset each other's count and slip past the limit.
+        count = self.storage.incr(count_key, 1, ttl=self.window)
+        reset = None if count == 1 else self.storage.get(reset_key)
+        if not reset:
             reset = now + self.window
             self.storage.set(reset_key, reset, ttl=self.window)
-            self.storage.set(count_key, 1, ttl=self.window)
-            return {"count": 1, "reset": reset}
-
-        new_count = self.storage.incr(count_key, 1, ttl=self.window)
-        reset = self.storage.get(reset_key) or (now + self.window)
-        return {"count": new_count, "reset": reset}
+        return {"count": count, "reset": reset}
 
     def _cleanup_expired_local(self, now: float) -> None:
         if now - self._last_cleanup >= self.window:

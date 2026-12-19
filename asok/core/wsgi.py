@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import inspect
 import json
 import logging
@@ -613,19 +614,38 @@ class WSGIMixin:
             return self._not_found_response(request)
         self._assign_page_metadata(request, page_file)
         try:
-            return self._run_dispatch(request, page_file)
-        except RedirectException as redir:
-            raise self._build_final_redirect(request, environ, redir)
-        except AbortException as abort:
-            return self._abort_to_error_page(request, abort)
+            result = self._run_dispatch(request, page_file)
         except Exception as e:
-            return self._handle_dispatch_exception(request, e)
+            return self._recover_dispatch(request, environ, e)
+        if inspect.iscoroutine(result):
+            return self._await_dispatch(request, environ, result)
+        return result
+
+    async def _await_dispatch(
+        self, request: Request, environ: dict[str, Any], result: Any
+    ) -> Any:
+        """Under ASGI the page runs when awaited: handle its outcome there too."""
+        try:
+            return self._normalize_error_body(request, await result)
+        except Exception as e:
+            return self._recover_dispatch(request, environ, e)
+
+    def _recover_dispatch(
+        self, request: Request, environ: dict[str, Any], e: Exception
+    ) -> Any:
+        """Turn a redirect, an abort or an error raised by a page into a response."""
+        if isinstance(e, RedirectException):
+            raise self._build_final_redirect(request, environ, e)
+        if isinstance(e, AbortException):
+            return self._abort_to_error_page(request, e)
+        return self._handle_dispatch_exception(request, e)
 
     def _resolve_request_page(self, request: Request) -> Optional[str]:
         parts = [p for p in request.path.split("/") if p]
         page_file, route_params = self._resolve_route(parts, request=request)
         request.params.update(route_params)
         request._current_page_file = page_file
+        request._route_page_file = page_file
         return page_file
 
     def _run_dispatch(self, request: Request, page_file: str) -> Any:
@@ -921,6 +941,9 @@ class WSGIMixin:
             csrf_failure = self._enforce_csrf(req)
             if csrf_failure is not None:
                 return csrf_failure
+            cached = self._ssg_page_in_chain(req, page_file)
+            if cached is not None:
+                return cached
             if module:
                 return self._dispatch_module(req, module, page_file)
             return self._dispatch_template(req, page_file)
@@ -1147,6 +1170,10 @@ class WSGIMixin:
     def _run_middleware_chain(
         self, request: Request, module: Any, core_layer: Callable
     ) -> Any:
+        if getattr(request, "_generating_ssg", False):
+            # No visitor here: the middlewares run when the page is served.
+            with request_context(request):
+                return core_layer(request)
         if self._asyncio_loop_running():
             return self._run_in_async_loop(request, core_layer)
         if self._needs_async_chain(module, request):
@@ -1306,9 +1333,15 @@ class WSGIMixin:
         if isinstance(e, TemplateError):
             return self._handle_template_error(request, e)
         if isinstance(e, AsokException):
-            request.status = "500 Internal Server Error"
-            return self._render_error_page(request, 500, message=str(e))
+            return self._handle_framework_error(request, e)
         return None
+
+    def _handle_framework_error(self, request: Request, e: Exception) -> Any:
+        # SECURITY: these messages can carry hosts, paths or SQL.
+        logger.error("Unhandled framework error: %s", e, exc_info=True)
+        request.status = "500 Internal Server Error"
+        message = str(e) if self.config.get("DEBUG") else None
+        return self._render_error_page(request, 500, message=message)
 
     def _handle_template_error(self, request: Request, e: Exception) -> Any:
         import sys
@@ -1438,6 +1471,7 @@ class WSGIMixin:
         headers = [("Content-Type", request.content_type)]
         headers += environ.get("asok.extra_headers", [])
         headers += self._cookie_headers(request, environ)
+        headers += self._security_headers(request=request)
         headers.append(("Content-Length", str(len(output))))
         self._maybe_add_vary_cookie(request, environ, headers)
         start_response(request.status, headers)
@@ -1624,9 +1658,7 @@ class WSGIMixin:
     def _maybe_attach_toolbar_headers(
         self, request: Request, headers: list[tuple[str, str]]
     ) -> None:
-        if not (self.config.get("DEBUG") or self.config.get("TOOLBAR")):
-            return
-        if not hasattr(request, "_asok_sql_log"):
+        if not self._show_toolbar() or not hasattr(request, "_asok_sql_log"):
             return
         sql_log = request._asok_sql_log
         headers.append(("X-Asok-SQL-Count", str(len(sql_log))))
@@ -1700,6 +1732,32 @@ class WSGIMixin:
             return True
         return path in cls._NOISE_PATHS or path.startswith("/.well-known/")
 
+    def _metrics_route(self, request: Request) -> str:
+        """Route label for the metrics: the pattern, never the visited address.
+
+        Real addresses hold ids, reset tokens or a private admin path, and bots
+        probing random ones would use up every available label.
+        """
+        page_file = getattr(request, "_route_page_file", None)
+        if page_file:
+            return self._route_pattern(page_file)
+        if self._is_static_or_noise(request.path):
+            return "(static)"
+        admin = getattr(self, "_admin", None)
+        if admin and self._is_admin_path(request, admin):
+            return "(admin)"
+        return "(other)"
+
+    def _route_pattern(self, page_file: str) -> str:
+        for root in getattr(self, "_pages_search_paths", None) or [
+            os.path.join(self.root_dir, self.dirs["PAGES"])
+        ]:
+            rel = os.path.relpath(page_file, root)
+            if not rel.startswith(os.pardir):
+                route = os.path.splitext(rel)[0].replace(os.sep, "/")
+                return f"/{route}".removesuffix("/" + self.config["INDEX"]) or "/"
+        return "(other)"
+
     def _record_request_metrics(
         self, request: Request, duration: float, status_holder: list[str]
     ) -> None:
@@ -1709,7 +1767,7 @@ class WSGIMixin:
             status_str = status_holder[0] if status_holder else "200 OK"
             status_code = status_str.split()[0]
             default_metrics.record_http_request(
-                request.method, status_code, request.path, duration
+                request.method, status_code, self._metrics_route(request), duration
             )
         except Exception:
             pass
@@ -1778,9 +1836,10 @@ class WSGIMixin:
         if res is sentinel:
             return None
         body = res.encode("utf-8") if isinstance(res, str) else res
-        start_response(
-            "429 Too Many Requests", [("Content-Type", "text/plain; charset=utf-8")]
-        )
+        headers = [("Content-Type", "text/plain; charset=utf-8")]
+        headers += request.environ.get("asok.extra_headers", [])
+        headers += self._security_headers(request=request)
+        start_response("429 Too Many Requests", headers)
         return [body]
 
     def _run_specialized_handlers(
@@ -1914,18 +1973,26 @@ class WSGIMixin:
         )
         return [body]
 
+    def _metrics_are_served(self, path: str) -> bool:
+        """SECURITY: in production the metrics need a token or an explicit opt-in."""
+        config = self.config
+        if path != config.get("METRICS_PATH", "/metrics"):
+            return False
+        return bool(
+            config.get("METRICS_ENABLED", True)
+            and any(config.get(k) for k in ("METRICS_TOKEN", "METRICS_PUBLIC", "DEBUG"))
+        )
+
     def _handle_metrics(
         self, request: Request, start_response: Callable
     ) -> Optional[list[bytes]]:
-        metrics_path = self.config.get("METRICS_PATH", "/metrics")
-        if request.path != metrics_path:
-            return None
-        if not self.config.get("METRICS_ENABLED", True):
+        if not self._metrics_are_served(request.path):
             return None
         metrics_token = self.config.get("METRICS_TOKEN")
         if metrics_token:
             auth = request.environ.get("HTTP_AUTHORIZATION", "")
-            if auth != f"Bearer {metrics_token}":
+            expected = f"Bearer {metrics_token}"
+            if not hmac.compare_digest(auth.encode(), expected.encode()):
                 start_response(
                     "401 Unauthorized",
                     [

@@ -174,10 +174,11 @@ def test_worker_failure_exhausts_retries_and_sends_to_dlq(mock_redis) -> None:
         # Verify pushed to DLQ
         mock_redis.lpush.assert_called_with(
             "asok:dlq",
+            # The job travels inside a signed envelope
             pytest.approx_json_contains(
                 {
-                    "id": "test-exhausted-uuid",
-                    "error": "ValueError: Something went wrong",
+                    "v": 1,
+                    "job": '"error": "ValueError: Something went wrong"',
                 }
             ),
         )

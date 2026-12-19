@@ -1,8 +1,16 @@
 from __future__ import annotations
 
 import os
+from typing import TextIO
 
 from .style import Style
+
+
+def _open_private(path: str) -> TextIO:
+    """Open a file for writing that only its owner can read (it holds SECRET_KEY)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.chmod(path, 0o600)  # the file may already exist with wider permissions
+    return os.fdopen(fd, "w")
 
 
 def run_deploy(root: str, prod_dir: str | None = None) -> None:
@@ -53,11 +61,6 @@ loglevel = "info"
     listen 80;
     server_name yourdomain.com; # <--- UPDATE THIS
 
-    # Security headers
-    add_header X-Frame-Options "SAMEORIGIN";
-    add_header X-XSS-Protection "1; mode=block";
-    add_header X-Content-Type-Options "nosniff";
-
     # Gzip Compression
     gzip on;
     gzip_vary on;
@@ -69,14 +72,21 @@ loglevel = "info"
         proxy_pass http://unix:{prod_root}/{app_name}.sock;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }}
 
     location /static/ {{
         alias {prod_root}/src/partials/;
-        expires 30d;
-        add_header Cache-Control "public, no-transform";
+        add_header Cache-Control "public, max-age=2592000, no-transform";
+        # Asok sends the security headers itself, except for these files
+        add_header X-Frame-Options "SAMEORIGIN";
+        add_header X-Content-Type-Options "nosniff";
+    }}
+
+    # src/partials also holds the server-side templates: never serve their source
+    location ~* ^/static/html/ {{
+        return 404;
     }}
 
     # WebSocket support (Asok native)
@@ -112,7 +122,7 @@ ExecStart={prod_root}/venv/bin/gunicorn wsgi:app -c deployment/gunicorn_conf.py
 [Install]
 WantedBy=multi-user.target
 """
-    with open(os.path.join(deploy_dir, f"{app_name}.service"), "w") as f:
+    with _open_private(os.path.join(deploy_dir, f"{app_name}.service")) as f:
         f.write(service_conf)
     print(
         f"  {Style.GREEN}✓{Style.RESET} Generated {app_name}.service (App web server)"
@@ -121,7 +131,8 @@ WantedBy=multi-user.target
     # 3.5. SystemD Worker Service
     worker_service_conf = f"""[Unit]
 Description=Asok Background Task Worker: {app_name}
-After=network.target redis-server.service
+# Redis is redis-server on Debian/Ubuntu, redis elsewhere: unknown names are ignored
+After=network.target redis-server.service redis.service
 
 [Service]
 User=www-data
@@ -140,7 +151,7 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 """
-    with open(os.path.join(deploy_dir, f"{app_name}-worker.service"), "w") as f:
+    with _open_private(os.path.join(deploy_dir, f"{app_name}-worker.service")) as f:
         f.write(worker_service_conf)
     print(
         f"  {Style.GREEN}✓{Style.RESET} Generated {app_name}-worker.service (Background tasks)"

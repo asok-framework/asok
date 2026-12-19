@@ -603,7 +603,8 @@ class SessionStore:
     def _write_session_file(self, fpath: str, entry: dict[str, Any]) -> None:
         # Write to a temp file then os.replace() so a crash mid-write can never
         # leave a truncated JSON file (which would silently drop the session).
-        tmp_path = f"{fpath}.tmp"
+        # The name is unique: concurrent requests may save the same session.
+        tmp_path = f"{fpath}.{secrets.token_hex(8)}.tmp"
         try:
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w") as f:

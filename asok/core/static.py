@@ -5,11 +5,16 @@ import mimetypes
 import os
 from typing import Any, Callable, Optional
 
+from ..utils.image import is_image
+
 _STATIC_MIME_FALLBACKS = {
     ".js": "application/javascript",
     ".css": "text/css",
     ".woff2": "font/woff2",
     ".woff": "font/woff",
+    # Unknown to Python before 3.13 on servers without a mime.types file
+    ".webp": "image/webp",
+    ".avif": "image/avif",
 }
 
 
@@ -76,6 +81,8 @@ class StaticMixin:
         headers = [
             ("Content-Type", mimetype),
             ("Content-Length", str(len(content))),
+            # SECURITY: uploads are served from here; never let them be sniffed.
+            ("X-Content-Type-Options", "nosniff"),
             (
                 "Cache-Control",
                 "public, max-age=31536000, immutable"
@@ -158,6 +165,18 @@ class StaticMixin:
             return parts
         return None
 
+    @staticmethod
+    def _stored_static_path(static_path: str) -> str:
+        """The requested file, or its optimized copy when only that one is left.
+
+        ``asok build`` replaces ``logo.png`` with ``logo.png.webp``. An address
+        written by hand in a page, a stylesheet or an email must keep working.
+        """
+        if os.path.isfile(static_path) or not is_image(static_path):
+            return static_path
+        webp_path = static_path + ".webp"
+        return webp_path if os.path.isfile(webp_path) else static_path
+
     def _handle_static_request(
         self, request: Any, environ: dict[str, Any], start_response: Callable
     ) -> Optional[list[bytes]]:
@@ -171,7 +190,9 @@ class StaticMixin:
             # SECURITY: Enforce containment inside the specific static subdirectory (base_path/parts[0])
             # to prevent directory traversal via URL paths like /css/../template.html
             subdir_path = os.path.abspath(os.path.join(base_path, parts[0]))
-            static_path = os.path.abspath(os.path.join(subdir_path, *parts[1:]))
+            static_path = self._stored_static_path(
+                os.path.abspath(os.path.join(subdir_path, *parts[1:]))
+            )
             traversal = self._check_static_path_traversal(
                 static_path, subdir_path, request, start_response
             )

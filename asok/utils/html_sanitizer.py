@@ -92,28 +92,90 @@ def _check_html_limits(html: str) -> str | None:
     return None
 
 
+_RE_COMMENT_OPEN = re.compile("<!--")
+
+_DANGEROUS_TAGS = (
+    "script|style|iframe|object|embed|applet|link|meta|base|form|input|textarea|button"
+)
+_RE_DANGEROUS_OPEN = re.compile(rf"<\s*({_DANGEROUS_TAGS})", re.IGNORECASE)
+_RE_DANGEROUS_CLOSE = {
+    name: re.compile(f"</{name}>", re.IGNORECASE) for name in _DANGEROUS_TAGS.split("|")
+}
+
+# SECURITY: these patterns run on untrusted input. Each is anchored on a word start
+# or bounded by "<" so that no repeated prefix makes the matching time quadratic.
+_PRECLEAN_PATTERNS = (
+    # Event handlers (onclick, onerror, onload, etc.)
+    (re.compile(r'(?<!\w)on\w+\s*=\s*["\'][^"\']*["\']', re.IGNORECASE), ""),
+    (re.compile(r"(?<!\w)on\w+\s*=\s*\w+", re.IGNORECASE), ""),
+    # javascript: protocol (remove entire value)
+    (
+        re.compile(
+            r'(href|src)\s*=\s*["\']javascript:[^"\']*["\']',
+            re.IGNORECASE,
+        ),
+        "",
+    ),
+    # data: protocol except for images
+    (
+        re.compile(
+            r'(<img[^<>]+src\s*=\s*["\'])data:(?!image/)',
+            re.IGNORECASE,
+        ),
+        r"\1",
+    ),
+    (re.compile(r'(<a[^<>]+href\s*=\s*["\'])data:', re.IGNORECASE), r"\1"),
+)
+
+
+def remove_delimited(text: str, opener: re.Pattern, closer: str) -> str:
+    """Remove every span from `opener` to the next `closer`, in linear time.
+
+    A lazy regex such as ``<!--.*?-->`` rescans the rest of the text for every
+    unclosed opener, which lets a small payload keep a worker busy for minutes.
+    """
+    parts = []
+    pos = 0
+    while match := opener.search(text, pos):
+        end = text.find(closer, match.end())
+        if end == -1:
+            break
+        parts.append(text[pos : match.start()])
+        pos = end + len(closer)
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _end_of_element(html: str, name: str, pos: int, unclosed: set[str]) -> int:
+    """Position after the closing tag of `name`, or `pos` if there is none."""
+    if name in unclosed:
+        return pos
+    closing = _RE_DANGEROUS_CLOSE[name].search(html, pos)
+    if closing is None:
+        unclosed.add(name)
+        return pos
+    return closing.end()
+
+
+def _remove_dangerous_elements(html: str) -> str:
+    parts = []
+    pos = 0
+    unclosed: set[str] = set()
+    while match := _RE_DANGEROUS_OPEN.search(html, pos):
+        tag_end = html.find(">", match.end())
+        if tag_end == -1:
+            break
+        parts.append(html[pos : match.start()])
+        pos = _end_of_element(html, match.group(1).lower(), tag_end + 1, unclosed)
+    parts.append(html[pos:])
+    return "".join(parts)
+
+
 def _clean_dangerous_html_patterns(html: str) -> str:
-    # Remove comments
-    html = re.sub(r"<!--.*?-->", "", html, flags=re.DOTALL)
-
-    # Remove dangerous tags entirely
-    dangerous_tags = r"<\s*(script|style|iframe|object|embed|applet|link|meta|base|form|input|textarea|button)[^>]*?>.*?</\1>|<\s*(script|style|iframe|object|embed|applet|link|meta|base|form|input|textarea|button)[^>]*?/?>"
-    html = re.sub(dangerous_tags, "", html, flags=re.IGNORECASE | re.DOTALL)
-
-    # Remove event handlers (onclick, onerror, onload, etc.)
-    html = re.sub(r'\s*on\w+\s*=\s*["\'][^"\']*["\']', "", html, flags=re.IGNORECASE)
-    html = re.sub(r"\s*on\w+\s*=\s*\w+", "", html, flags=re.IGNORECASE)
-
-    # Remove javascript: protocol (remove entire value)
-    html = re.sub(
-        r'(href|src)\s*=\s*["\']javascript:[^"\']*["\']', "", html, flags=re.IGNORECASE
-    )
-
-    # Remove data: protocol except for images
-    html = re.sub(
-        r'(<img[^>]+src\s*=\s*["\'])data:(?!image/)', r"\1", html, flags=re.IGNORECASE
-    )
-    html = re.sub(r'(<a[^>]+href\s*=\s*["\'])data:', r"\1", html, flags=re.IGNORECASE)
+    html = remove_delimited(html, _RE_COMMENT_OPEN, "-->")
+    html = _remove_dangerous_elements(html)
+    for pattern, replacement in _PRECLEAN_PATTERNS:
+        html = pattern.sub(replacement, html)
     return html
 
 
@@ -201,7 +263,8 @@ def sanitize_html(html: str) -> str:
     tag_count = 0
     max_tags = 10_000
 
-    for match in tag_pattern.finditer(html):
+    # Nothing after the last ">" can be a tag; scanning it would be quadratic.
+    for match in tag_pattern.finditer(html, 0, html.rfind(">") + 1):
         tag_count += 1
         if tag_count > max_tags:
             break
@@ -283,7 +346,7 @@ def _sanitize_attributes(tag: str, attrs: str) -> str:
     sanitized = []
     # SECURITY: Enhanced regex to match both quoted and unquoted attributes
     attr_pattern = re.compile(
-        r'(\w+)\s*=\s*(?:(["\'])((?:(?!\2).)*)\2|([^\s>]+))', re.IGNORECASE
+        r'(?<!\w)(\w+)\s*=\s*(?:(["\'])((?:(?!\2).)*)\2|([^\s>]+))', re.IGNORECASE
     )
 
     for match in attr_pattern.finditer(attrs):
@@ -394,10 +457,11 @@ def sanitize_html_strict(html: str) -> str:
     try:
         import nh3
 
+        # nh3 sets rel itself on links and refuses a config that also allows it.
         return nh3.clean(
             html,
             tags=ALLOWED_TAGS,
-            attributes=ALLOWED_ATTRIBUTES,
+            attributes={t: a - {"rel"} for t, a in ALLOWED_ATTRIBUTES.items()},
             url_schemes={"http", "https", "mailto"},
         )
     except ImportError:

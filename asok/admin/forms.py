@@ -552,7 +552,7 @@ def _fetch_inline_children(item: Any, rel_name: str) -> list[Any]:
 def _get_target_cols(target: Any) -> list[str]:
     cols = []
     for k, field in target._fields.items():
-        if getattr(field, "is_password", False):
+        if getattr(field, "is_password", False) or getattr(field, "hidden", False):
             continue
         cols.append(k)
         if len(cols) >= 4:
@@ -837,15 +837,25 @@ class FormMixin:
     ) -> set[str]:
         """Field names to hide from the form entirely (surface reduction).
 
-        Two sources: the graphical per-role "champs verrouillés" rule
-        (`<slug>.lock:<field>`), and — for an own-scoped user — the auto-managed
-        owner FK (what stops a writer ever seeing every user). The apply path
-        re-checks these (defense in depth).
+        Three sources: the graphical per-role "champs verrouillés" rule
+        (`<slug>.lock:<field>`), — for an own-scoped user — the auto-managed
+        owner FK (what stops a writer ever seeing every user), and the account
+        privilege fields. The apply path re-checks these (defense in depth).
         """
         locked = user_locked_fields(
             getattr(request, "user", None), entry.get("slug", "")
         )
-        return locked | self._own_owner_hidden(request, entry, model)
+        return (
+            locked
+            | self._own_owner_hidden(request, entry, model)
+            | self._hidden_privileges(request, model)
+        )
+
+    def _hidden_privileges(self, request: Any, model: Any) -> set[str]:
+        """Account fields that decide rights: only a super-admin may set them."""
+        if request is None or not self._is_auth_model(model):
+            return set()
+        return self._unsettable_privileges(request, model)
 
     def _own_owner_hidden(
         self, request: Any, entry: dict[str, Any], model: Any

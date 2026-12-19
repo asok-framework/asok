@@ -57,8 +57,21 @@ class TracingMiddleware:
             request.response_headers.append(("X-Trace-ID", trace_id))
             request.response_headers.append(("X-Span-ID", span_id))
 
-    def _record_response_status(self, span: Any, response: Any) -> None:
-        status_code = getattr(response, "status_code", 200)
+    @staticmethod
+    def _response_status(response: Any, request: Any) -> int:
+        """Handlers usually return a string: the status is then on the request."""
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int):
+            return code
+        try:
+            return int(str(getattr(request, "status", 200)).split()[0])
+        except (ValueError, IndexError):
+            return 200
+
+    def _record_response_status(
+        self, span: Any, response: Any, request: Any = None
+    ) -> None:
+        status_code = self._response_status(response, request)
         span.set_attribute("http.status_code", status_code)
         if status_code >= 500:
             span.status = "error"
@@ -82,7 +95,7 @@ class TracingMiddleware:
 
         with span:
             response = next_handler(request)
-            self._record_response_status(span, response)
+            self._record_response_status(span, response, request)
             self._inject_response_headers(
                 response, trace_id, span.span_id, flags, request=request
             )

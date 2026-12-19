@@ -387,6 +387,8 @@ def test_own_scope_fails_closed_on_missing_owner_column():
     writer = _user(f"{entry['slug']}.view,{entry['slug']}.own", uid=1)
     q = a._apply_admin_scope(_req(a.app, writer), GpDrift.query(), entry)
     assert q.count() == 0  # fail closed, no crash
+    # GpDrift stays registered: leave no broken table for the backup tests.
+    eng.execute("DROP TABLE gp_drift")
 
 
 def test_superadmin_scope_sees_all_rows(admin):

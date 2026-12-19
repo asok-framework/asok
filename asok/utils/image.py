@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 from typing import Optional
 
@@ -33,6 +34,11 @@ def _validate_image_binary(bin_path: str, root: str) -> bool:
         logger.warning(f"Security validation failed for binary path: {e}")
         return False
     if not os.path.exists(bin_path):
+        logger.warning(
+            "Image not optimized: cwebp is missing (%s). "
+            "Run 'asok image --install' on this machine.",
+            bin_path,
+        )
         return False
     return True
 
@@ -117,6 +123,7 @@ def optimize_image(
     output_path = filepath + ".webp"
 
     if _run_cwebp(bin_path, abs_filepath, output_path):
+        shutil.copymode(filepath, output_path)  # a private image stays private
         _cleanup_original_image(filepath, keep_original)
         return output_path
 

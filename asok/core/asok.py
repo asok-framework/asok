@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 from ..middleware import rate_limit_middleware
 from ..orm import Model
 from ..session import SessionStore
+from ..utils.env import strip_quotes
 from .asgi import ASGIMixin
 from .assets import AssetMixin
 from .errors import ErrorRendererMixin
@@ -94,6 +95,8 @@ class Asok(
             "SESSION_PATH": ".asok/sessions",
             "SESSION_TTL": 86400,
             "SESSION_SAMESITE": "Lax",
+            # True only if every tenant shares one users table
+            "TENANT_SHARED_SESSIONS": False,
             "TOTP_ENCRYPTION_KEY": None,
             "MAX_CONTENT_LENGTH": 10 * 1024 * 1024,  # 10 MB
             "HTML_MINIFY": None,  # Follows !DEBUG if None
@@ -108,6 +111,9 @@ class Asok(
             "HEALTHCHECK_ENABLED": True,
             "METRICS_ENABLED": True,
             "METRICS_PATH": "/metrics",
+            # Outside DEBUG, /metrics answers 404 unless one of these is set
+            "METRICS_TOKEN": None,
+            "METRICS_PUBLIC": False,
             "SLOW_QUERY_THRESHOLD_MS": 100,
             "WS_ADAPTER": "memory",
             "WS_REDIS_URL": "redis://localhost:6379/0",
@@ -265,9 +271,7 @@ class Asok(
 
     @staticmethod
     def _strip_quotes(val: str) -> str:
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-            return val[1:-1]
-        return val
+        return strip_quotes(val)
 
     @classmethod
     def _is_env_override_active(cls, override: bool) -> bool:

@@ -574,7 +574,7 @@ def render_otp(field: Any, val: str, merged: dict[str, Any]) -> str:
 
     # Hidden input to store the complete OTP.
     # Value is updated imperatively via Asok.updateHiddenValue() on each input/keyup
-    current_otp = current_value[:length]
+    current_otp = escape(current_value[:length])
     html_out += f'<input type="hidden" name="{field.name}" id="{field.name}" value="{current_otp}" asok-ref="hidden_{field.name}">'
     html_out += "</div>"
     return html_out
@@ -586,9 +586,16 @@ def render_month(field: Any, val: str, merged: dict[str, Any]) -> str:
     return f"<input{_render_attrs(attrs)}>"
 
 
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def render_rating(field: Any, val: str, merged: dict[str, Any]) -> str:
     max_stars = field.attrs.get("max_stars", 5)
-    current_rating = int(field.value) if field.value else 0
+    current_rating = _int_or_zero(field.value)
 
     container_attrs = _extract_nested_attrs(merged, "container")
     container_class = container_attrs.get("class", "")

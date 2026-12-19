@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import logging
 import os
 import re
@@ -136,7 +137,6 @@ class UploadedFile:
         self.content: bytes = content
         self.size: int = len(content)
         self.content_type: Optional[str] = content_type
-        self._validated: bool = False
 
     def read(self, size: int = -1) -> bytes:
         """Read and return up to *size* bytes of the file content.
@@ -266,7 +266,6 @@ class UploadedFile:
         self._check_allowed_types(detected_mime, allowed_types)
         self._check_extension_match(detected_mime, detected_exts)
 
-        self._validated = True
         return True
 
     # ── save() helpers ──────────────────────────────────────────────────────
@@ -358,7 +357,6 @@ class UploadedFile:
 
         is_dir = destination.endswith(("/", "\\"))
         if is_dir or os.path.isdir(dest):
-            os.makedirs(dest, exist_ok=True)
             return os.path.join(dest, safe_name)
         return os.path.join(os.path.dirname(dest), safe_name)
 
@@ -384,23 +382,37 @@ class UploadedFile:
         self._validate_local_dest_safety(dest, base_dir, destination)
         return dest
 
-    def _deduplicate_dest(self, dest: str) -> str:
-        """Append a counter suffix if the destination file already exists."""
-        if not os.path.exists(dest):
-            return dest
+    @staticmethod
+    def _candidate_paths(dest: str):
+        """`dest`, then `dest` with an increasing counter suffix."""
+        yield dest
         base, ext = os.path.splitext(dest)
-        counter = 1
-        while os.path.exists(f"{base}_{counter}{ext}"):
-            counter += 1
-        return f"{base}_{counter}{ext}"
+        for counter in itertools.count(1):
+            yield f"{base}_{counter}{ext}"
 
-    def _write_local_file(self, dest: str, content: bytes, private: bool) -> None:
-        """Write content to disk and apply file permissions."""
+    def _write_local_file(self, dest: str, content: bytes, private: bool) -> str:
+        """Write to the first free path and return it.
+
+        SECURITY: O_EXCL makes "is it free?" and "create it" one step, so two
+        simultaneous uploads can't overwrite each other. The mode is given at
+        creation: a private file is never readable by others, even briefly.
+        """
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, "wb") as f:
-            f.write(content)
-        chmod = 0o600 if private else 0o644
-        os.chmod(dest, chmod)
+        mode = 0o600 if private else 0o644
+        for path in self._candidate_paths(dest):
+            # The optimized copy of an earlier upload whose original was removed:
+            # this one would overwrite it.
+            if os.path.exists(path + ".webp"):
+                continue
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            except FileExistsError:
+                continue
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+            os.chmod(path, mode)
+            return path
+        raise OSError(f"No free file name for {dest}")  # pragma: no cover
 
     def _maybe_optimize_image(self, dest: str) -> None:
         """Run image optimization if enabled and applicable."""
@@ -415,14 +427,13 @@ class UploadedFile:
         logger = logging.getLogger("asok.upload")
         safe_name = self._build_safe_name(secure_filename)
         dest = self._resolve_local_dest(destination, safe_name)
-        dest = self._deduplicate_dest(dest)
 
         logger.debug("Saving uploaded file to: %s", dest)
 
         content_to_write = self._sanitize_svg_content(
             self.content, dest, validate, logger
         )
-        self._write_local_file(dest, content_to_write, private)
+        dest = self._write_local_file(dest, content_to_write, private)
         self._maybe_optimize_image(dest)
 
         self.filename = os.path.basename(dest)
@@ -436,7 +447,8 @@ class UploadedFile:
 
         if not validate:
             self._warn_validation_disabled()
-        elif not self._validated:
+        else:
+            # Always: an earlier validate_mime_type() may have used a wider list.
             self.validate_mime_type(allowed_types)
 
     def save(

@@ -33,9 +33,12 @@
   };
   const asokFetch = (url, options = {}) => {
     const opts = Object.assign({}, options);
-    if (opts.headers instanceof Headers) {
+    // fetch() drops a Request's own headers as soon as init.headers is given.
+    const isRequest = typeof Request !== 'undefined' && url instanceof Request;
+    if (isRequest && !opts.headers) opts.headers = url.headers;
+    if (opts.headers instanceof Headers || Array.isArray(opts.headers)) {
       const hObj = {};
-      opts.headers.forEach((v, k) => { hObj[k] = v; });
+      new Headers(opts.headers).forEach((v, k) => { hObj[k] = v; });
       opts.headers = hObj;
     } else {
       opts.headers = Object.assign({}, opts.headers || {});
@@ -54,7 +57,7 @@
         opts.body.append('csrf_token', token);
       }
     }
-    if (!opts.credentials) {
+    if (!opts.credentials && !isRequest) {
       opts.credentials = 'same-origin';
     }
     return _nativeFetch(url, opts);
@@ -1667,9 +1670,15 @@
     document.dispatchEvent(new CustomEvent('asok:dismiss', { detail: { key } }));
   };
 
+  // Matches inside root, root included: after a swap, root is the inserted node.
+  const queryWithin = (root, selector) => {
+    const found = root.querySelectorAll ? Array.from(root.querySelectorAll(selector)) : [];
+    return root.matches && root.matches(selector) ? [root].concat(found) : found;
+  };
+
   const initDismissables = (root = document) => {
     const selector = '[asok-dismiss], [data-asok-dismiss], [data-dismiss]';
-    const els = root.querySelectorAll ? root.querySelectorAll(selector) : [];
+    const els = queryWithin(root, selector);
     els.forEach(el => {
       const key = el.getAttribute('asok-dismiss') || el.getAttribute('data-asok-dismiss') || el.getAttribute('data-dismiss');
       if (key && isDismissed(key)) {
@@ -1748,6 +1757,41 @@
   };
 
   // ── 2. Accessible Modal Directive (asok-modal) ───────────────
+  // A native <dialog> needs none of this: showModal() already does it.
+  const MODAL_SELECTOR = '[asok-modal], [data-asok-modal], [data-modal]';
+  const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  const modalOpeners = new WeakMap();
+
+  const labelModal = (modal) => {
+    if (!modal.hasAttribute('role')) modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    if (modal.hasAttribute('aria-label') || modal.hasAttribute('aria-labelledby')) return;
+    const heading = modal.querySelector('h1, h2, h3, h4, h5, h6');
+    if (!heading) return;
+    if (!heading.id) heading.id = 'asok-modal-title-' + Math.random().toString(36).slice(2, 10);
+    modal.setAttribute('aria-labelledby', heading.id);
+  };
+
+  const focusInModal = (modal) => {
+    if (!modal.hasAttribute('tabindex')) modal.setAttribute('tabindex', '-1');
+    (modal.querySelector('[autofocus]') || modal).focus();
+  };
+
+  const keepFocusInModal = (e, modal) => {
+    const items = Array.from(modal.querySelectorAll(FOCUSABLE)).filter(el => el.getClientRects().length);
+    const first = items[0] || modal;
+    const last = items[items.length - 1] || modal;
+    const active = document.activeElement;
+    const outside = !modal.contains(active);
+    if (e.shiftKey && (outside || active === first || active === modal)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (outside || active === last)) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
   const openModal = (modalId) => {
     const modal = document.querySelector(`[asok-modal="${modalId}"], [data-asok-modal="${modalId}"], [data-modal="${modalId}"]`);
     if (!modal) {
@@ -1755,11 +1799,14 @@
       return;
     }
     if (modal.tagName === 'DIALOG' && modal.showModal) {
-      modal.showModal();
+      if (!modal.open) modal.showModal();
     } else {
+      if (!modal.classList.contains('is-open')) modalOpeners.set(modal, document.activeElement);
       modal.style.display = '';
       modal.removeAttribute('hidden');
       modal.classList.add('is-open');
+      labelModal(modal);
+      focusInModal(modal);
     }
     document.dispatchEvent(new CustomEvent('asok:modal-open', { detail: { modalId } }));
   };
@@ -1773,24 +1820,35 @@
       modal.style.display = 'none';
       modal.setAttribute('hidden', '');
       modal.classList.remove('is-open');
+      const opener = modalOpeners.get(modal);
+      modalOpeners.delete(modal);
+      if (opener && opener.isConnected && opener.focus) opener.focus();
     }
     document.dispatchEvent(new CustomEvent('asok:modal-close', { detail: { modal } }));
   };
 
   document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' && e.key !== 'Tab') return;
+    const openModals = Array.from(document.querySelectorAll(MODAL_SELECTOR))
+      .filter(m => m.tagName !== 'DIALOG' && m.classList.contains('is-open') && m.getClientRects().length);
+    if (!openModals.length) return;
     if (e.key === 'Escape') {
-      const openModals = document.querySelectorAll('[asok-modal].is-open, [data-asok-modal].is-open, [data-modal].is-open');
       openModals.forEach(m => closeModal(m));
+    } else {
+      keepFocusInModal(e, openModals[openModals.length - 1]);
     }
   });
 
   // ── 3. Smooth Scroll Helpers (asok-scroll-top / asok-scroll-to)
+  const scrollBehavior = () =>
+    window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+
   const scrollToElement = (target) => {
     if (target === 'top' || !target) {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      window.scrollTo({ top: 0, behavior: scrollBehavior() });
     } else {
       const el = typeof target === 'string' ? document.querySelector(target) : target;
-      if (el) el.scrollIntoView({ behavior: 'smooth' });
+      if (el) el.scrollIntoView({ behavior: scrollBehavior() });
     }
   };
 
@@ -1827,11 +1885,12 @@
 
   // ── 4. Character Counter Directive (asok-char-count) ─────────
   const initCharCounters = (root = document) => {
-    const counters = root.querySelectorAll('[asok-char-count], [data-asok-char-count], [data-char-count]');
+    const counters = queryWithin(root, '[asok-char-count], [data-asok-char-count], [data-char-count]');
     counters.forEach(counter => {
       const targetSelector = counter.getAttribute('asok-char-count') || counter.getAttribute('data-asok-char-count') || counter.getAttribute('data-char-count');
       const input = document.querySelector(targetSelector);
-      if (!input) return;
+      if (!input || counter.__asokCountedInput === input) return;
+      counter.__asokCountedInput = input;
       const update = () => {
         const max = parseInt(input.getAttribute('maxlength') || '0', 10);
         const current = input.value ? input.value.length : 0;
@@ -1849,7 +1908,73 @@
   initCharCounters();
 
   // ── 5. Declarative Tabs Directive (asok-tabs) ────────────────
-  const initTabs = (root = document) => {
+  const TAB = '[asok-tab], [data-asok-tab], [data-tab]';
+  const TAB_PANEL = '[asok-tab-panel], [data-asok-tab-panel], [data-tab-panel]';
+  const tabName = (el) => el.getAttribute('asok-tab') || el.getAttribute('data-asok-tab') || el.getAttribute('data-tab');
+  const panelName = (el) => el.getAttribute('asok-tab-panel') || el.getAttribute('data-asok-tab-panel') || el.getAttribute('data-tab-panel');
+  const isCurrentTab = (tab) => tab.classList.contains('is-active') ||
+    tab.classList.contains('active') || tab.getAttribute('aria-selected') === 'true';
+
+  // Only buttons and links sharing a parent of their own can be exposed as a tab
+  // list; any other markup keeps its click behaviour and its own semantics.
+  const getTabList = (container) => {
+    const tabs = Array.from(container.querySelectorAll(TAB));
+    const list = tabs.length ? tabs[0].parentElement : null;
+    const valid = list && !list.querySelector(TAB_PANEL) &&
+      tabs.every(t => t.parentElement === list && /^(BUTTON|A)$/.test(t.tagName));
+    return valid ? { list, tabs } : null;
+  };
+
+  const linkTabPanel = (tab, panels) => {
+    const panel = panels.find(p => panelName(p) === tabName(tab));
+    if (!panel) return;
+    const uid = Math.random().toString(36).slice(2, 10);
+    if (!panel.id) panel.id = 'asok-panel-' + uid;
+    if (!tab.id) tab.id = 'asok-tab-' + uid;
+    tab.setAttribute('aria-controls', panel.id);
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', tab.id);
+  };
+
+  const describeTabs = (container) => {
+    const group = getTabList(container);
+    if (!group || group.list.getAttribute('role') === 'tablist') return;
+    group.list.setAttribute('role', 'tablist');
+    const panels = Array.from(container.querySelectorAll(TAB_PANEL));
+    const current = group.tabs.find(isCurrentTab) || group.tabs[0];
+    group.tabs.forEach(tab => {
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-selected', String(tab === current));
+      tab.tabIndex = tab === current ? 0 : -1;
+      linkTabPanel(tab, panels);
+    });
+  };
+
+  const enhanceTabs = (root = document) => {
+    queryWithin(root, '[asok-tabs], [data-asok-tabs], [data-tabs]').forEach(describeTabs);
+  };
+
+  const nextTabIndex = (key, index, count) => {
+    if (key === 'ArrowRight') return (index + 1) % count;
+    if (key === 'ArrowLeft') return (index - 1 + count) % count;
+    if (key === 'Home') return 0;
+    if (key === 'End') return count - 1;
+    return -1;
+  };
+
+  document.addEventListener('keydown', (e) => {
+    const tab = e.target.closest ? e.target.closest('[role="tab"]') : null;
+    const container = tab ? tab.closest('[asok-tabs], [data-asok-tabs], [data-tabs]') : null;
+    const group = container ? getTabList(container) : null;
+    if (!group) return;
+    const next = nextTabIndex(e.key, group.tabs.indexOf(tab), group.tabs.length);
+    if (next === -1) return;
+    e.preventDefault();
+    group.tabs[next].focus();
+    group.tabs[next].click();
+  });
+
+  const initTabs = () => {
     document.addEventListener('click', (e) => {
       const tabBtn = e.target.closest('[asok-tab], [data-asok-tab], [data-tab]');
       if (!tabBtn) return;
@@ -1861,9 +1986,11 @@
         if (id === tabId) {
           btn.classList.add('is-active', 'active');
           btn.setAttribute('aria-selected', 'true');
+          if (btn.getAttribute('role') === 'tab') btn.tabIndex = 0;
         } else {
           btn.classList.remove('is-active', 'active');
           btn.setAttribute('aria-selected', 'false');
+          if (btn.getAttribute('role') === 'tab') btn.tabIndex = -1;
         }
       });
 
@@ -1881,6 +2008,7 @@
   };
 
   initTabs();
+  enhanceTabs();
 
   // ── 7. Declarative Top Navigation Progress Bar (asok-progress) ────
   const startProgress = () => {
@@ -1964,6 +2092,10 @@
   window.Asok.init = (el) => {
     if (_prevDirectivesInit) _prevDirectivesInit(el);
     init(el);
+    const root = el || document;
+    initDismissables(root);
+    initCharCounters(root);
+    enhanceTabs(root);
   };
 
   window.Asok.store = globalStore;

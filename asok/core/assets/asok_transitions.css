@@ -294,3 +294,50 @@
   transition-property: transform, opacity;
   transition-timing-function: var(--ease-out-expo);
 }
+
+/* Reduced motion: keep the fades, drop the movement. */
+@media (prefers-reduced-motion: reduce) {
+  .asok-slide-out,
+  .asok-slide-out.is-leaving,
+  .asok-slide-in,
+  .asok-slide-in.is-entering,
+  .asok-scale-out,
+  .asok-scale-out.is-leaving,
+  .asok-scale-in,
+  .asok-scale-in.is-entering,
+  .asok-fly-out,
+  .asok-fly-out.is-leaving,
+  .asok-fly-in,
+  .asok-fly-in.is-entering,
+  .asok-blur-out,
+  .asok-blur-out.is-leaving,
+  .asok-blur-in,
+  .asok-blur-in.is-entering,
+  .asok-bounce-out,
+  .asok-bounce-out.is-leaving,
+  .asok-bounce-in,
+  .asok-bounce-in.is-entering,
+  .asok-page-out,
+  .asok-page-out.is-leaving,
+  .asok-page-in,
+  .asok-page-in.is-entering,
+  .asok-slide-left-out,
+  .asok-slide-left-out.is-leaving,
+  .asok-slide-left-in,
+  .asok-slide-left-in.is-entering,
+  .asok-slide-right-out,
+  .asok-slide-right-out.is-leaving,
+  .asok-slide-right-in,
+  .asok-slide-right-in.is-entering,
+  .asok-slide-up-out,
+  .asok-slide-up-out.is-leaving,
+  .asok-slide-up-in,
+  .asok-slide-up-in.is-entering,
+  .asok-slide-down-out,
+  .asok-slide-down-out.is-leaving,
+  .asok-slide-down-in,
+  .asok-slide-down-in.is-entering {
+    transform: none;
+    filter: none;
+  }
+}

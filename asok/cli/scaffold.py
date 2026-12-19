@@ -98,10 +98,11 @@ def _write_scaffold_files(
 
     secret_key = secrets.token_hex(32)
     _write_file(root, ".env", f"DEBUG=true\nSECRET_KEY={secret_key}\n")
+    os.chmod(os.path.join(root, ".env"), 0o600)
     _write_file(
         root,
         ".gitignore",
-        "__pycache__/\n*.py[cod]\nvenv/\n.venv/\ndb.sqlite3\ndb.sqlite3-shm\ndb.sqlite3-wal\n.env\n.DS_Store\n.asok/\nsrc/partials/uploads/\nsrc/partials/css/base.build.css\n",
+        "__pycache__/\n*.py[cod]\nvenv/\n.venv/\ndb.sqlite3\ndb.sqlite3-shm\ndb.sqlite3-wal\n.env\n.env.*\n.DS_Store\n.asok/\nsrc/partials/uploads/\nsrc/partials/css/base.build.css\n",
     )
     _write_file(root, "src/partials/js/base.js", "")
     _write_file(root, "src/partials/uploads/.gitkeep", "")

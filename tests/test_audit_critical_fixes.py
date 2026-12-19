@@ -138,5 +138,5 @@ def test_query_where_contains():
 
     q = DummyUser.query().where_contains("name", "100%_user\\test")
     sql = q.to_sql()
-    assert "WHERE name LIKE ?" in sql
-    assert q._args[0] == "%100\\%\\_user\\\\test%"
+    assert "WHERE name LIKE ? ESCAPE '!'" in sql
+    assert q._args[0] == "%100!%!_user\\test%"

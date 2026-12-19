@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable
 
 from ..templates import SafeString
+
+logger = logging.getLogger("asok.admin")
 
 
 class WidgetMixin:
@@ -55,8 +58,10 @@ class WidgetMixin:
     def _run_widget(self, request: Any, w: dict) -> dict:
         try:
             result = w["render"](request)
-        except Exception as e:
-            result = f'<div class="muted">Widget error: {e}</div>'
+        except Exception:
+            # The message may hold user data: it goes to the log, not to the page.
+            logger.exception("Admin widget %r failed", w["title"])
+            result = '<div class="muted">Widget error</div>'
         if isinstance(result, dict):
             html = result.get("html", "")
             footer = result.get("footer", "")

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import html
+import json
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union
+from urllib.parse import urlencode
 
 from .templates import SafeString, _extract_nested_attrs, _render_attrs
 
@@ -53,6 +55,11 @@ def _merge_attrs(
             for k, v in other.items():
                 _merge_single_attr(merged, k, v)
     return merged
+
+
+def _is_private_field(field: Any) -> bool:
+    """Password and hidden fields are never shown, nor sent to the browser."""
+    return bool(getattr(field, "hidden", False) or getattr(field, "is_password", False))
 
 
 class TableColumn:
@@ -144,7 +151,7 @@ class Table:
     def _detect_columns_from_model(self, query: Any) -> list[TableColumn]:
         res = []
         for name, field in query.model._fields.items():
-            if name == "id" or getattr(field, "hidden", False):
+            if name == "id" or _is_private_field(field):
                 continue
             res.append(TableColumn(name, label=field.label))
         return res
@@ -156,7 +163,7 @@ class Table:
         res = []
         fields = getattr(first, "_fields", getattr(type(first), "_fields", {}))
         for name, field in fields.items():
-            if name == "id" or getattr(field, "hidden", False):
+            if name == "id" or _is_private_field(field):
                 continue
             label = getattr(field, "label", None) or name.replace("_", " ").title()
             res.append(TableColumn(name, label=label))
@@ -261,11 +268,17 @@ class Table:
         search_query = self._get_search_query()
         if not (search_query and self._search_fields):
             return q
-        for i, field in enumerate(self._search_fields):
-            if i == 0:
-                q = q.where(field, "LIKE", f"%{search_query}%")
-            else:
-                q = q.or_where(field, "LIKE", f"%{search_query}%")
+        # SECURITY: the ORs stay in their own group, so the search cannot widen a
+        # condition already on the query (a user or tenant filter, for example).
+        outer = q.clone()
+        outer._group_wheres()
+        q = outer.clone()
+        q._wheres, q._args = [], []
+        for field in self._search_fields:
+            q = q.or_where(field, "LIKE", f"%{search_query}%")
+        q._group_wheres()
+        q._wheres = outer._wheres + q._wheres
+        q._args = outer._args + q._args
         return q
 
     def _apply_filters(self, q: Any) -> Any:
@@ -280,8 +293,23 @@ class Table:
     def _get_data_from_query(self) -> dict[str, Any]:
         q = self._apply_search(self.query)
         q = self._apply_filters(q)
-        page = int(self.request.get("page", 1)) if self.request else 1
-        return q.paginate(page=page, per_page=self._per_page)
+        return q.paginate(page=self._current_page(), per_page=self._per_page)
+
+    def _current_page(self) -> int:
+        try:
+            return max(1, int(self.request.get("page", 1))) if self.request else 1
+        except (TypeError, ValueError):
+            return 1
+
+    def _page_url(self, page: int) -> str:
+        """Link to a page that keeps the active search and filters."""
+        params = {"page": page}
+        names = ["search"] + [f"filter_{k}" for k in self._filters]
+        for name in names if self.request else []:
+            val = self.request.get(name)
+            if val:
+                params[name] = val
+        return "?" + urlencode(params)
 
     def _get_data(self) -> dict[str, Any]:
         """Process the query with search, filters, and pagination.
@@ -296,7 +324,8 @@ class Table:
         row = {}
         fields = getattr(item, "_fields", getattr(type(item), "_fields", {}))
         for name in fields:
-            row[name] = getattr(item, name)
+            if not _is_private_field(fields[name]):
+                row[name] = getattr(item, name)
         row["id"] = getattr(item, "id", None)
         return row
 
@@ -378,9 +407,9 @@ class Table:
 
                 # JS Logic: fetch -> update state
                 js_click = f"{confirm_logic}fetch(`{js_url}`, {{method:'{method}'}}).then(r => {{ if(r.ok) items = items.filter(i => (i.id || i.value) !== (item.id || item.value)) }})"
-                html_out += f'<button asok-on:click="{js_click}" class="asok-btn-table" title="{label}" style="border:none;cursor:pointer">{label}</button>'
+                html_out += f'<button asok-on:click="{js_click}" class="asok-btn-table" title="{html.escape(label)}" style="border:none;cursor:pointer">{html.escape(label)}</button>'
             else:
-                html_out += f'<a asok-bind:href="`{js_url}`" class="asok-btn-table" title="{label}">{label}</a>'
+                html_out += f'<a asok-bind:href="`{js_url}`" class="asok-btn-table" title="{html.escape(label)}">{html.escape(label)}</a>'
         html_out += "</td>"
         return html_out
 
@@ -427,8 +456,6 @@ class Table:
         return html_out
 
     def _reactive_state_json(self) -> str:
-        import json
-
         raw_items = []
         if isinstance(self.query, (list, dict)):
             raw_items = (
@@ -436,8 +463,10 @@ class Table:
             )
         else:
             raw_items = self.query.all()
-        items_json = self._to_json_list(raw_items)
-        return json.dumps(items_json).replace("'", "&#39;")
+        # SECURITY: full escaping. The value sits in an attribute, where the
+        # browser decodes entities: an unescaped "&#39;" typed by a user would
+        # otherwise close the string.
+        return html.escape(json.dumps(self._to_json_list(raw_items), default=str))
 
     def _render_reactive_header(self, filter_base: str) -> str:
         header_attrs = _extract_nested_attrs(self.attrs, "header")
@@ -680,7 +709,7 @@ class Table:
         page_link_attrs = _extract_nested_attrs(self.attrs, "page_link")
         if curr > 1:
             prev_attrs = _merge_attrs(
-                {"class": "asok-page-link", "href": f"?page={curr - 1}"},
+                {"class": "asok-page-link", "href": self._page_url(curr - 1)},
                 page_link_attrs,
             )
             html_out += f"<a {_render_attrs(prev_attrs)}>&laquo; Prev</a>"
@@ -688,14 +717,14 @@ class Table:
         for p in range(1, total_pages + 1):
             active = "active" if p == curr else ""
             link_attrs = _merge_attrs(
-                {"class": f"asok-page-link {active}".strip(), "href": f"?page={p}"},
+                {"class": f"asok-page-link {active}".strip(), "href": self._page_url(p)},
                 page_link_attrs,
             )
             html_out += f"<a {_render_attrs(link_attrs)}>{p}</a>"
 
         if curr < total_pages:
             next_attrs = _merge_attrs(
-                {"class": "asok-page-link", "href": f"?page={curr + 1}"},
+                {"class": "asok-page-link", "href": self._page_url(curr + 1)},
                 page_link_attrs,
             )
             html_out += f"<a {_render_attrs(next_attrs)}>Next &raquo;</a>"

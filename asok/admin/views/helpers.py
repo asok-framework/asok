@@ -261,17 +261,16 @@ class HelperViewsMixin:
 
         return self._apply_list_filters(query, request, entry)
 
-    def _query_distinct_values(self, model: Any, f: str) -> list[Any]:
+    _MAX_FILTER_VALUES = 500
+
+    def _query_distinct_values(
+        self, request: Any, entry: dict[str, Any], f: str
+    ) -> list[Any]:
+        """Distinct values among the rows this user may see, not the whole table."""
         try:
-            engine = model.get_engine()
-            q_f = engine.quote_identifier(f)
-            q_table = engine.quote_identifier(model._table)
-            rows = engine.execute(
-                f"SELECT DISTINCT {q_f} FROM {q_table} ORDER BY {q_f}"
-            )
-            return [
-                list(r.values())[0] for r in rows if list(r.values())[0] is not None
-            ]
+            query = self._apply_admin_scope(request, entry["model"].query(), entry)
+            query = query.group_by(f).order_by(f).limit(self._MAX_FILTER_VALUES)
+            return [v for v in query.pluck(f) if v is not None]
         except Exception:
             return []
 
@@ -311,7 +310,7 @@ class HelperViewsMixin:
             if self._is_date_or_datetime_field(field, f):
                 out.append(self._build_date_range_filter(request, f))
             else:
-                values = self._query_distinct_values(model, f)
+                values = self._query_distinct_values(request, entry, f)
                 current = request.args.get(f"filter_{f}", "")
                 options = self._build_filter_options(field, f, values, current)
                 out.append(

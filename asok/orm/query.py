@@ -9,7 +9,12 @@ from typing import Any, Generic, Optional, TypeVar, Union
 from .exceptions import _UNSET
 from .list import ModelList
 from .model import Model
-from .utils import MODELS_REGISTRY, interpolate_sql
+from .utils import (
+    LIKE_ESCAPE_CLAUSE,
+    MODELS_REGISTRY,
+    escape_like,
+    interpolate_sql,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +112,7 @@ class Query(Generic[T]):
         self._wheres: list[str] = []
         self._args: list[Any] = []
         self._order: Optional[str] = None
+        self._order_args: list[Any] = []
         self._limit: Optional[int] = None
         self._offset: Optional[int] = None
         self._groups: list[str] = []
@@ -126,6 +132,7 @@ class Query(Generic[T]):
         q._wheres = list(self._wheres)
         q._args = list(self._args)
         q._order = self._order
+        q._order_args = list(self._order_args)
         q._limit = self._limit
         q._offset = self._offset
         q._groups = list(self._groups)
@@ -158,11 +165,35 @@ class Query(Generic[T]):
             return obj
 
     def _apply_global_scopes(self) -> None:
-        """Apply all active global scopes defined on the model."""
+        """Apply all active global scopes defined on the model.
+
+        SECURITY: the caller's conditions are parenthesised first. AND binds
+        tighter than OR, so ``a OR b AND deleted_at IS NULL`` would let every
+        row of the ``a`` branch escape the scope.
+        """
+        self._group_wheres()
         for name, scope in self.model._global_scopes.items():
             if name not in self._disabled_global_scopes:
-                scope(self)
+                self._run_scope(scope)
                 self._disabled_global_scopes.add(name)
+        self._union_queries = [q._scoped() for q in self._union_queries]
+        self._intersect_queries = [q._scoped() for q in self._intersect_queries]
+
+    def _group_wheres(self) -> None:
+        """Parenthesise the current conditions when they contain an OR."""
+        if any(w.startswith("OR ") for w in self._wheres):
+            self._wheres = [f"({self._join_wheres()})"]
+
+    def _run_scope(self, scope: Any) -> None:
+        outer, self._wheres = self._wheres, []
+        scope(self)
+        self._group_wheres()
+        self._wheres = outer + self._wheres
+
+    def _scoped(self) -> Query[T]:
+        clone = self.clone()
+        clone._apply_global_scopes()
+        return clone
 
     def without_global_scope(self, name: str) -> Query[T]:
         """Disable a specific global scope for this query."""
@@ -416,24 +447,23 @@ class Query(Generic[T]):
             Product.query().like('description', '100%', escape_wildcards=True)
         """
         if escape_wildcards:
-            # SECURITY: Escape backslash first, then wildcards
-            pattern = (
-                pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            )
+            return self._where_like_escaped(column, escape_like(pattern))
         return self.where(column, "LIKE", pattern)
+
+    def _where_like_escaped(self, column: str, pattern: str) -> Query[T]:
+        self.where(column, "LIKE", pattern)
+        self._wheres[-1] += LIKE_ESCAPE_CLAUSE
+        return self
 
     def where_contains(self, column: str, substring: str) -> Query[T]:
         """Safely search for a substring within a column, automatically escaping SQL LIKE wildcards.
 
-        SECURITY: Escapes '%', '_', and '\\' characters in user input to prevent LIKE-injection.
+        SECURITY: Escapes '%' and '_' in user input to prevent LIKE-injection.
 
         Example:
             User.query().where_contains('name', 'John%')
         """
-        escaped = (
-            substring.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        )
-        return self.where(column, "LIKE", f"%{escaped}%")
+        return self._where_like_escaped(column, f"%{escape_like(substring)}%")
 
     def or_where(self, column: str, op_or_val: Any, val: Any = _UNSET) -> Query[T]:
         """Append an OR condition."""
@@ -493,7 +523,9 @@ class Query(Generic[T]):
 
         # Let the engine build the similarity ordering expression
         self._order = self.model.get_engine().vector_distance_sql(column, metric)
-        self._args.append(prepared_val)
+        # Kept apart from the WHERE args: ORDER BY is emitted after every condition,
+        # including those added later (where(), global scopes, set operations).
+        self._order_args = [prepared_val]
         return self.limit(limit)
 
     def search(self, term: str) -> Query[T]:
@@ -516,6 +548,7 @@ class Query(Generic[T]):
             raise ValueError(f"Invalid column: {col}")
         direction = "DESC" if column.startswith("-") else "ASC"
         self._order = f"{col} {direction}"
+        self._order_args = []
         return self
 
     def _resolve_order_column(self, column: str, fallback_to_id: bool = False) -> str:
@@ -564,8 +597,9 @@ class Query(Generic[T]):
 
     def _build_where(self) -> str:
         """Build the WHERE clause, correctly handling OR fragments."""
-        if not self._wheres:
-            return ""
+        return f" WHERE {self._join_wheres()}" if self._wheres else ""
+
+    def _join_wheres(self) -> str:
         where_sql = ""
         for i, w in enumerate(self._wheres):
             if i == 0:
@@ -574,7 +608,7 @@ class Query(Generic[T]):
                 where_sql += " " + w
             else:
                 where_sql += " AND " + w
-        return " WHERE " + where_sql
+        return where_sql
 
     def to_sql(self) -> str:
         """Return the SQL query string with placeholders."""
@@ -590,12 +624,7 @@ class Query(Generic[T]):
         """
         clone = self.clone()
         clone._apply_global_scopes()
-        all_args = list(clone._args)
-        for u in clone._union_queries:
-            all_args.extend(u._args)
-        for i in clone._intersect_queries:
-            all_args.extend(i._args)
-        return interpolate_sql(clone.to_sql(), all_args)
+        return interpolate_sql(clone._build(), clone._collect_all_args())
 
     def __repr__(self) -> str:
         return f"<Query: {self.to_sql()}>"
@@ -658,12 +687,11 @@ class Query(Generic[T]):
         return results
 
     def _collect_all_args(self) -> list[Any]:
+        """Args for the full statement, in the order `_build()` emits them."""
         all_args = list(self._args)
-        for q in self._union_queries:
+        for q in self._union_queries + self._intersect_queries:
             all_args.extend(q._args)
-        for q in self._intersect_queries:
-            all_args.extend(q._args)
-        return all_args
+        return all_args + self._order_args
 
     def _instantiate_results(self, rows, sql: str, all_args: list[Any]) -> ModelList[T]:
         return ModelList(
@@ -991,14 +1019,10 @@ class Query(Generic[T]):
         return self._build(select="COUNT(*)")
 
     def _args_for_set_ops(self) -> list[Any]:
-        all_args = list(self._args)
-        if not (self._union_queries or self._intersect_queries):
-            return all_args
-        for q in self._union_queries:
-            all_args.extend(q._args)
-        for q in self._intersect_queries:
-            all_args.extend(q._args)
-        return all_args
+        """Args for an aggregate, whose ORDER BY only survives in a subquery."""
+        if self._union_queries or self._intersect_queries or self._groups:
+            return self._collect_all_args()
+        return list(self._args)
 
     def _aggregate(self, func: str, column: str) -> Any:
         """Perform a SQL aggregate function (SUM, AVG, etc.) on a column."""
@@ -1042,7 +1066,7 @@ class Query(Generic[T]):
         clone = self.clone()
         clone._apply_global_scopes()
         sql = clone._build_pluck_sql(column)
-        all_args = clone._args_for_set_ops()
+        all_args = clone._collect_all_args()
         rows = clone.model.get_engine(op="read", shard=clone._shard).execute(
             sql, all_args
         )

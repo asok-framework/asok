@@ -407,8 +407,9 @@
 
   // Fetch the page and perform swapping
   function performBlockSwap(url, blockName, selector, mode, options, sourceElement) {
-    if (document.dispatchEvent(new CustomEvent('asok:before', { detail: { url: url, block: blockName } })) === false) {
-      return;
+    const beforeEvent = new CustomEvent('asok:before', { cancelable: true, detail: { url: url, block: blockName } });
+    if (!document.dispatchEvent(beforeEvent)) {
+      return Promise.resolve();
     }
 
     const cleanBlockHeader = (blockName || '').split(',').map(b => b.trim().replace(/^#/, '')).join(',');
@@ -986,10 +987,28 @@
     });
   }
 
+  // Last page shown, without its #fragment. popstate also fires for fragment
+  // links, which must not reload the page.
+  const currentPage = () => location.pathname + location.search;
+  let lastPage = currentPage();
+  ['pushState', 'replaceState'].forEach(function (name) {
+    const native = history[name];
+    history[name] = function () {
+      const result = native.apply(this, arguments);
+      lastPage = currentPage();
+      return result;
+    };
+  });
+
+  const isClientRouted = () => !!window.AsokRouter &&
+    !!document.querySelector('[asok-router], [data-asok-router], [data-router]');
+
   window.addEventListener('popstate', function (e) {
+    const samePage = lastPage === currentPage();
+    lastPage = currentPage();
     if (e.state && e.state.url && e.state.b) {
       performBlockSwap(e.state.url, e.state.b, e.state.sel, e.state.mode, {}, null);
-    } else {
+    } else if (!samePage && !isClientRouted()) {
       location.reload();
     }
   });

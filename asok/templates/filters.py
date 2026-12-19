@@ -12,6 +12,14 @@ from .sandbox import _get
 from .undefined import Undefined
 
 _RE_STRIPTAGS = re.compile(r"<[^>]+>")
+_RE_MARKDOWN_LINK = re.compile(r"\[([^\[\]]+)\]\(([^)]+)\)")
+
+
+def _striptags_filter(v: Any) -> str:
+    s = str(v)
+    # Nothing after the last ">" can be a tag; scanning it would be quadratic.
+    end = s.rfind(">") + 1
+    return _RE_STRIPTAGS.sub("", s[:end]) + s[end:]
 
 
 def _clean_attr_key(k: str) -> str:
@@ -207,7 +215,7 @@ def _fallback_markdown_links(s: str) -> SafeString:
 
     parts: list[str] = []
     last_idx = 0
-    for m in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)", s):
+    for m in _RE_MARKDOWN_LINK.finditer(s, 0, s.rfind(")") + 1):
         parts.append(_html.escape(s[last_idx : m.start()]))
         label, url = m.group(1), m.group(2).strip()
         if _is_safe_url(url):
@@ -274,7 +282,7 @@ TEMPLATE_FILTERS = _FiltersDict(
         "default": lambda v, d="": (
             d if isinstance(v, Undefined) or v is None or v == "" else v
         ),
-        "striptags": lambda v: _RE_STRIPTAGS.sub("", str(v)),
+        "striptags": _striptags_filter,
         "length": lambda v: len(v),
         "date": lambda v, f="%d/%m/%Y": _date_filter(v, f),
         "epoch": lambda v, f="%d/%m/%Y %H:%M": _epoch_filter(v, f),

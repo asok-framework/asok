@@ -3,20 +3,32 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import os
-import traceback
 from typing import Any
 
 from ...exceptions import RedirectException
 from ...forms import Form
 from ...orm import ModelError
+from ...orm.utils import LIKE_ESCAPE_CLAUSE, escape_like
 from ..access_rules import (
     resolve_owner_field,
     user_is_own_scoped,
     user_locked_fields,
 )
 from ..constants import ALLOWED_UPLOAD_MIMES, BLOCKED_EXTENSIONS
+from ..privileges import (
+    AUTH_PRIVILEGE_FIELDS,
+    PRIVILEGE_FIELDS,
+    assignable_role_ids,
+    is_protected_account,
+    is_role_relation,
+    is_secret_column,
+    is_super_admin,
+)
 from ..utils import _display
+
+logger = logging.getLogger("asok.admin")
 
 
 class CRUDViewsMixin:
@@ -33,6 +45,20 @@ class CRUDViewsMixin:
         except ValueError:
             return query.order_by("-id")
 
+    def _requested_ordering(self, request: Any, entry: dict[str, Any]) -> Any:
+        """Ordering for the list/export, ignoring `sort` on secret columns.
+
+        SECURITY: sorting by a password or hidden column reveals its relative
+        value row by row, even though the cell itself is masked.
+        """
+        default = entry.get("ordering") or "-id"
+        sort = request.args.get("sort")
+        if not sort:
+            return default
+        col = sort.lstrip("-")
+        secret = is_secret_column(col, entry["model"]._fields.get(col))
+        return default if secret else sort
+
     def _sync_sessions_if_needed(self, entry: dict[str, Any]) -> None:
         slug = entry.get("slug")
         m_name = getattr(entry.get("model"), "__name__", "")
@@ -44,11 +70,7 @@ class CRUDViewsMixin:
                 # from the live session store until /active-sessions was opened.)
                 self._fetch_all_raw_sessions()
             except Exception as e:
-                import logging
-
-                logging.getLogger("asok.admin").debug(
-                    "Session sync before list failed: %s", e
-                )
+                logger.debug("Session sync before list failed: %s", e)
 
     @staticmethod
     def _safe_per_page(request: Any, default: int) -> int:
@@ -71,7 +93,7 @@ class CRUDViewsMixin:
 
         per_page = self._safe_per_page(request, entry["per_page"])
         page = self._safe_page(request)
-        ordering = request.args.get("sort") or entry.get("ordering") or "-id"
+        ordering = self._requested_ordering(request, entry)
 
         query = self._build_query(request, entry, with_trashed=trash)
         query = self._apply_query_ordering(query, ordering)
@@ -186,6 +208,11 @@ class CRUDViewsMixin:
         return breadcrumbs
 
     @staticmethod
+    def _chart_query(source: Any) -> Any:
+        """A fresh query: `source` is a model, or an already scoped query."""
+        return source.clone() if hasattr(source, "clone") else source.query()
+
+    @staticmethod
     def _count_model_records_for_day(model: Any, now: Any, days_ago: int) -> int:
         import datetime
 
@@ -200,7 +227,8 @@ class CRUDViewsMixin:
         end = (target_date + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
         try:
             return (
-                model.where("created_at", ">=", start)
+                CRUDViewsMixin._chart_query(model)
+                .where("created_at", ">=", start)
                 .where("created_at", "<", end)
                 .count()
             )
@@ -228,7 +256,8 @@ class CRUDViewsMixin:
         # _count_model_records_for_day for why datetime suffixes are avoided.
         try:
             return (
-                model.where("created_at", ">=", start)
+                CRUDViewsMixin._chart_query(model)
+                .where("created_at", ">=", start)
                 .where("created_at", "<", end_exclusive)
                 .count()
             )
@@ -313,10 +342,11 @@ class CRUDViewsMixin:
         return labels, data
 
     @classmethod
-    def _collect_model_list_chart(cls, model: Any) -> dict | None:
+    def _collect_model_list_chart(cls, model: Any, scoped: Any = None) -> dict | None:
         fields = getattr(model, "_fields", {})
         if "created_at" not in fields:
             return None
+        model = scoped if scoped is not None else model
         import datetime
 
         now = datetime.date.today()
@@ -382,9 +412,7 @@ class CRUDViewsMixin:
         bulk_edit_fields = self._build_bulk_edit_fields(request, entry, trash)
         bulk_actions = self._build_bulk_actions(request, entry, trash)
         breadcrumbs = self._build_list_breadcrumbs(entry, trash)
-        list_chart = (
-            self._collect_model_list_chart(entry["model"]) if not trash else None
-        )
+        list_chart = None if trash else self._scoped_list_chart(request, entry)
 
         auth_model_name = self.app.config.get("AUTH_MODEL", "User")
         is_auth_model = entry["model"].__name__ == auth_model_name
@@ -442,6 +470,11 @@ class CRUDViewsMixin:
             breadcrumbs=breadcrumbs,
             list_chart=list_chart,
         )
+
+    def _scoped_list_chart(self, request: Any, entry: dict[str, Any]) -> dict | None:
+        model = entry["model"]
+        scoped = self._apply_admin_scope(request, model.query(), entry)
+        return self._collect_model_list_chart(model, scoped)
 
     def _trash(self, request: Any, entry: dict[str, Any]) -> Any:
         # Trash (bin) is an admin-only area — enforced server-side, not just hidden.
@@ -518,15 +551,38 @@ class CRUDViewsMixin:
             raise RedirectException(self.prefix + "/" + slug)
         return filtered_ids
 
+    def _is_auth_model(self, model: Any) -> bool:
+        return model.__name__ == self.app.config.get("AUTH_MODEL", "User")
+
+    def _is_account_above(self, request: Any, model: Any, item: Any) -> bool:
+        """True when `item` is an admin account the current user may not touch."""
+        return self._is_auth_model(model) and is_protected_account(
+            getattr(request, "user", None), item
+        )
+
+    def _drop_protected_accounts(
+        self, request: Any, model: Any, ids: list[int]
+    ) -> list[int]:
+        if not self._is_auth_model(model):
+            return ids
+        allowed = [i for i in ids if not self._is_id_above(request, model, i)]
+        if len(allowed) < len(ids):
+            request.flash(
+                "error", self.t(request, "This account has more rights than yours.")
+            )
+        return allowed
+
+    def _is_id_above(self, request: Any, model: Any, item_id: int) -> bool:
+        base = model.with_trashed() if model._soft_delete_field else model.query()
+        account = base.where("id", item_id).first()
+        return bool(account) and self._is_account_above(request, model, account)
+
     def _bulk_delete(self, request: Any, entry: dict[str, Any], ids: list[int]) -> Any:
         model = entry["model"]
         slug = entry["slug"]
         if not entry["can_delete"] or not self._can(request, slug, "delete"):
             return self._forbid(request)
-        for i in ids:
-            obj = model.find(id=i)
-            if obj:
-                self._move_to_admin_trash(request, entry, obj, slug)
+        ids = [i for i in ids if self._trash_by_id(request, entry, i)]
         self._log(
             request,
             "bulk_delete",
@@ -539,6 +595,12 @@ class CRUDViewsMixin:
             self.t(request, "Moved {count} items to trash", count=len(ids)),
         )
         return None
+
+    def _trash_by_id(self, request: Any, entry: dict[str, Any], i: int) -> bool:
+        obj = entry["model"].find(id=i)
+        return bool(obj) and self._move_to_admin_trash(
+            request, entry, obj, entry["slug"]
+        )
 
     def _bulk_force_delete(self, request: Any, model: Any, ids: list[int]) -> None:
         for i in ids:
@@ -626,7 +688,7 @@ class CRUDViewsMixin:
     ) -> bool:
         if getattr(user, "is_admin", False):
             return False
-        if getattr(field, "protected", False) or field_name in self._PRIVILEGE_FIELDS:
+        if getattr(field, "protected", False) or field_name in PRIVILEGE_FIELDS:
             return True
         return field_name in user_locked_fields(user, slug)
 
@@ -641,6 +703,15 @@ class CRUDViewsMixin:
             getattr(request, "user", None), entry["slug"], field, field_name
         )
 
+    def _is_bulk_write_allowed(
+        self, request: Any, entry: dict[str, Any], field: Any, field_name: str
+    ) -> bool:
+        if not field or field_name in self._unsettable_privileges(
+            request, entry["model"]
+        ):
+            return False
+        return self._is_bulk_field_allowed(request, entry, field, field_name)
+
     def _bulk_set_field(
         self, request: Any, entry: dict[str, Any], ids: list[int], field_name: str
     ) -> Any:
@@ -649,7 +720,7 @@ class CRUDViewsMixin:
         if not entry["can_edit"] or not self._can(request, slug, "edit"):
             return self._forbid(request)
         field = model._fields.get(field_name)
-        if not field or not self._is_bulk_field_allowed(request, entry, field, field_name):
+        if not self._is_bulk_write_allowed(request, entry, field, field_name):
             request.flash(
                 "error",
                 self.t(request, "Unknown field '{field}'", field=field_name),
@@ -725,9 +796,10 @@ class CRUDViewsMixin:
         if not model._soft_delete_field:
             return False, None
         if action == "force_delete":
-            self._require_admin_only(request)
-            self._bulk_force_delete(request, model, ids)
-            return True, None
+            forbidden = self._require_admin_only(request)
+            if forbidden is None:
+                self._bulk_force_delete(request, model, ids)
+            return True, forbidden
         if action == "restore":
             return True, self._bulk_restore_action(request, entry, ids)
         return False, None
@@ -755,6 +827,9 @@ class CRUDViewsMixin:
         model = entry["model"]
         slug = entry["slug"]
         ids = self._check_self_targeting(request, model, ids, slug)
+        ids = self._drop_protected_accounts(request, model, ids)
+        if not ids:
+            raise RedirectException(self.prefix + "/" + slug)
 
         res = self._dispatch_bulk_action(request, entry, ids, action)
         if res is not None:
@@ -763,7 +838,7 @@ class CRUDViewsMixin:
 
     def _fetch_export_items(self, request: Any, entry: dict[str, Any]) -> list[Any]:
         query = self._build_query(request, entry)
-        ordering = request.args.get("sort") or entry.get("ordering") or "-id"
+        ordering = self._requested_ordering(request, entry)
         query = self._apply_query_ordering(query, ordering)
         return query.get()
 
@@ -774,6 +849,8 @@ class CRUDViewsMixin:
         return attr() if callable(attr) else attr
 
     def _get_csv_cell_value(self, it: Any, col: str, model: Any) -> str:
+        if is_secret_column(col, model._fields.get(col)):
+            return "********"
         v = self._resolve_raw_csv_val(it, col, model)
         if v is None:
             return ""
@@ -800,7 +877,7 @@ class CRUDViewsMixin:
         return ""
 
     def _export_csv_template(self, request: Any, entry: dict[str, Any]) -> str:
-        importable = self._importable_fields(entry["model"], request)
+        importable = self._importable_fields(entry["model"], request, entry)
         buf = io.StringIO()
         csv.writer(buf).writerow(importable)
         data = buf.getvalue().encode("utf-8")
@@ -814,34 +891,101 @@ class CRUDViewsMixin:
         ]
         return ""
 
-    def _clone_item_data(self, model: Any, item: Any) -> dict:
-        data = {}
+    _NEVER_CLONED = (
+        "is_timestamp",
+        "is_password",
+        "is_soft_delete",
+        "protected",
+        "hidden",
+    )
+
+    def _clone_item_data(
+        self, request: Any, entry: dict[str, Any], item: Any
+    ) -> dict[str, Any]:
+        """Values to copy: never secrets, nor fields the user could not set."""
+        model = entry["model"]
+        locked = user_locked_fields(getattr(request, "user", None), entry["slug"])
+        skipped = locked | self._unsettable_privileges(request, model)
+        data = {
+            name: getattr(item, name, None)
+            for name, field in model._fields.items()
+            if name not in skipped and not self._is_never_cloned(field)
+        }
+        return {**data, **self._renamed_values(model, data)}
+
+    def _renamed_values(self, model: Any, data: dict[str, Any]) -> dict[str, Any]:
+        return {
+            name: self._free_copy_value(model, name, data[name])
+            for name in self._fields_to_rename(model)
+            if data.get(name)
+        }
+
+    def _is_never_cloned(self, field: Any) -> bool:
+        # A unique UUID is left empty: save() generates a new one.
+        if getattr(field, "is_uuid", False) and field.unique:
+            return True
+        return any(getattr(field, a, False) for a in self._NEVER_CLONED)
+
+    @staticmethod
+    def _is_free_text(field: Any) -> bool:
+        """False for e-mails, enums, files...: no other valid value can be made up."""
+        flags = {k for k, v in vars(field).items() if k.startswith("is_") and v}
+        return field.sql_type == "TEXT" and flags <= {"is_text", "is_slug"}
+
+    def _fields_to_rename(self, model: Any) -> set[str]:
+        """Unique texts, which the database would refuse if copied as they are."""
+        names = set()
         for name, field in model._fields.items():
-            if getattr(field, "is_timestamp", False):
+            if not field.unique or not self._is_free_text(field):
                 continue
-            if getattr(field, "is_password", False):
-                continue
-            if getattr(field, "is_soft_delete", False):
-                continue
-            data[name] = getattr(item, name, None)
-        return data
+            names.add(name)
+            # This slug is rebuilt from its source on each save.
+            if getattr(field, "always_update", False):
+                names.add(field.populate_from)
+        return names
+
+    @staticmethod
+    def _free_copy_value(model: Any, name: str, value: Any) -> Any:
+        """``value-copy``, or ``value-copy-2``, ``-3``... when already taken."""
+        text = str(value)
+        limit = getattr(model._fields[name], "max_length", None) or len(text) + 20
+        for number in range(1, 1000):
+            suffix = "-copy" if number == 1 else f"-copy-{number}"
+            candidate = text[: limit - len(suffix)] + suffix
+            same = model.query().without_global_scopes().where(name, candidate)
+            if not same.exists():
+                return candidate
+        return value
+
+    def _unsettable_privileges(self, request: Any, model: Any) -> set[str]:
+        """Privilege fields of `model` the current user may not write."""
+        if is_super_admin(getattr(request, "user", None)):
+            return set()
+        names = AUTH_PRIVILEGE_FIELDS if self._is_auth_model(model) else PRIVILEGE_FIELDS
+        return set(names)
 
     def _handle_admin_clone(
         self, request: Any, entry: dict, item: Any, slug: str
     ) -> Any:
         if not entry["can_add"] or not self._can(request, slug, "add"):
             return self._forbid(request)
-        data = self._clone_item_data(entry["model"], item)
-        try:
-            new_item = entry["model"].create(**data)
+        new_item = self._create_clone(request, entry, item)
+        if new_item:
             self._log(request, "clone", entry["model"].__name__, entity_id=new_item.id)
             request.flash("success", self.t(request, "Cloned successfully"))
-            raise RedirectException(f"{self.prefix}/{slug}/{new_item.id}")
-        except RedirectException:
-            raise
-        except Exception as exc:
+        raise RedirectException(f"{self.prefix}/{slug}/{(new_item or item).id}")
+
+    def _create_clone(self, request: Any, entry: dict[str, Any], item: Any) -> Any:
+        """The saved copy, or None after flashing why it failed."""
+        data = self._clone_item_data(request, entry, item)
+        try:
+            return entry["model"].create(**data)
+        except ModelError as exc:
             request.flash("error", str(exc))
-            raise RedirectException(f"{self.prefix}/{slug}/{item.id}")
+        except Exception:
+            logger.exception("Cloning %s #%s failed", entry["slug"], item.id)
+            request.flash("error", self.t(request, "This record could not be cloned."))
+        return None
 
     def _parse_lookup_limit(self, request: Any) -> int:
         try:
@@ -852,12 +996,12 @@ class CRUDViewsMixin:
     def _apply_lookup_search(
         self, query: Any, model: Any, searchable: list[str], q: str
     ) -> None:
-        q_safe = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escape_like(q)}%"
         placeholders = []
         for f in searchable:
             if model._valid_column(f):
-                placeholders.append(f"{f} LIKE ? ESCAPE '\\\\'")
-                query._args.append(f"%{q_safe}%")
+                placeholders.append(f"{f} LIKE ?{LIKE_ESCAPE_CLAUSE}")
+                query._args.append(pattern)
         if placeholders:
             query._wheres.append("(" + " OR ".join(placeholders) + ")")
         elif q.isdigit():
@@ -875,8 +1019,7 @@ class CRUDViewsMixin:
         model = entry["model"]
         q = self._get_q_param(request)
         limit = self._parse_lookup_limit(request)
-        query = model.query()
-        self._apply_admin_scope(request, query, entry)
+        query = self._apply_admin_scope(request, model.query(), entry)
         if q:
             searchable = entry.get("searchable")
             if not searchable:
@@ -891,15 +1034,6 @@ class CRUDViewsMixin:
             data.append({"id": o.id, "label": _display(o)})
         request.content_type = "application/json"
         return json.dumps(data)
-
-    _PRIVILEGE_FIELDS = (
-        "is_admin",
-        "is_superuser",
-        "is_staff",
-        "permissions",
-        "role",
-        "roles",
-    )
 
     def _is_blocked_import_attribute(self, field: Any) -> bool:
         for attr in (
@@ -925,9 +1059,20 @@ class CRUDViewsMixin:
             return False
         if self._is_populated_slug(field):
             return False
-        return allow_privileged or name not in self._PRIVILEGE_FIELDS
+        return allow_privileged or name not in PRIVILEGE_FIELDS
 
-    def _importable_fields(self, model: Any, request: Any = None) -> list[str]:
+    def _import_exclusions(
+        self, request: Any, entry: dict[str, Any] | None, model: Any
+    ) -> set[str]:
+        """Columns the edit form would not let this user write either."""
+        if not (request and entry):
+            return set()
+        configured = set(entry["readonly_fields"]) | set(entry["form_exclude"])
+        return configured | self._hidden_by_access(request, entry, model)
+
+    def _importable_fields(
+        self, model: Any, request: Any = None, entry: dict[str, Any] | None = None
+    ) -> list[str]:
         """Return field names that can be imported (skip auto/timestamps/passwords/files).
 
         Privilege fields (is_admin, permissions, roles, ...) are stripped unless the
@@ -936,10 +1081,12 @@ class CRUDViewsMixin:
         allow_privileged = bool(
             request and getattr(getattr(request, "user", None), "is_admin", False)
         )
+        excluded = self._import_exclusions(request, entry, model)
         return [
             name
             for name, field in model._fields.items()
-            if self._is_importable_field(field, name, allow_privileged=allow_privileged)
+            if name not in excluded
+            and self._is_importable_field(field, name, allow_privileged=allow_privileged)
         ]
 
     def _get_upload_size(self, upload: Any) -> int:
@@ -1067,10 +1214,13 @@ class CRUDViewsMixin:
     def _assert_csv_item_owned(
         self, item: Any, request: Any, entry: dict[str, Any] | None
     ) -> None:
-        owner_field = self._owner_field_for_entry(request, entry)
-        if item and owner_field:
-            if getattr(item, owner_field, None) != getattr(request.user, "id", None):
-                raise PermissionError("Cannot update record owned by another user")
+        """Refuse rows the user could not open from the list or the edit page."""
+        if not all((item, request, entry)):
+            return
+        if not self._scope_bulk_ids(request, entry, [item.id]):
+            raise PermissionError("Cannot update record owned by another user")
+        if self._is_account_above(request, entry["model"], item):
+            raise PermissionError("This account has more rights than yours.")
 
     def _find_csv_existing_item(
         self, model: Any, data: dict[str, Any], request: Any, entry: dict[str, Any] | None
@@ -1094,9 +1244,9 @@ class CRUDViewsMixin:
     ) -> str | None:
         if not (request and entry):
             return None
-        if getattr(self, "_is_own_scoped", lambda *_: False)(request, entry["slug"]):
-            return entry.get("owner_field") or "user_id"
-        return None
+        if not user_is_own_scoped(getattr(request, "user", None), entry["slug"]):
+            return None
+        return resolve_owner_field(entry["model"])
 
     def _flash_import_results(
         self, request: Any, created: int, updated: int, failed: int
@@ -1176,7 +1326,7 @@ class CRUDViewsMixin:
 
     def _import_csv(self, request: Any, entry: dict[str, Any]) -> Any:
         model = entry["model"]
-        importable = self._importable_fields(model, request)
+        importable = self._importable_fields(model, request, entry)
         report = None
         if request.method == "POST":
             upload = request.files.get("file") if request.files else None
@@ -1516,7 +1666,7 @@ class CRUDViewsMixin:
         # SECURITY: validate the ACTUAL file content via magic bytes, not the
         # client-supplied Content-Type (trivially forged). This is the same
         # authoritative check upload.save() runs; doing it here surfaces a clear
-        # error early, and save() then skips re-validation (self._validated).
+        # error early, before anything is written.
         try:
             upload.validate_mime_type(list(ALLOWED_UPLOAD_MIMES))
         except ValueError as e:
@@ -1653,15 +1803,21 @@ class CRUDViewsMixin:
         is_role: bool,
         editing_self: bool,
     ) -> bool:
+        if self._is_field_write_denied(request, entry, name):
+            return True
+
+        # Passwords and role permissions are declared `protected` to block mass
+        # assignment; both have their own gate here, so they come before the
+        # generic skip of protected fields.
         if getattr(field, "is_password", False):
             self._handle_password_field(request, name, item)
             return True
 
-        if self._field_apply_skipped(request, entry, name, field):
-            return True
-
         if self._is_permissions_field(name, is_role):
             self._apply_role_permissions(request, item)
+            return True
+
+        if self._field_apply_skipped(request, entry, name, field):
             return True
 
         return self._is_admin_self_edit(name, editing_self)
@@ -1680,6 +1836,16 @@ class CRUDViewsMixin:
         raw_perms = (request.form.get("permissions", "") or "").strip()
         setattr(item, "permissions", self._parse_permissions(raw_perms))
 
+    def _is_field_write_denied(
+        self, request: Any, entry: dict[str, Any], name: str
+    ) -> bool:
+        """Readonly, excluded from the form, or locked for the user's role."""
+        if name in entry["readonly_fields"] or name in entry["form_exclude"]:
+            return True
+        return name in user_locked_fields(
+            getattr(request, "user", None), entry.get("slug", "")
+        )
+
     def _field_apply_skipped(
         self, request: Any, entry: dict[str, Any], name: str, field: Any
     ) -> bool:
@@ -1689,13 +1855,9 @@ class CRUDViewsMixin:
         value for a field the role may not edit is ignored even if the form
         somehow carried it.
         """
-        if self._is_field_skipped(
-            name, field, set(entry["readonly_fields"]), set(entry["form_exclude"])
-        ):
-            return True
-        return name in user_locked_fields(
-            getattr(request, "user", None), entry.get("slug", "")
-        )
+        return self._is_field_write_denied(
+            request, entry, name
+        ) or self._is_field_skipped(name, field, set(), set())
 
     def _apply_single_field(
         self,
@@ -1758,13 +1920,23 @@ class CRUDViewsMixin:
         return True
 
     def _is_role_sync_authorized(
-        self, request: Any, name: str, editing_self: bool
+        self, request: Any, item: Any, name: str, rel: Any, editing_self: bool
     ) -> bool:
-        if name != "roles":
-            return True
+        """Who may change role membership.
+
+        SECURITY: holding roles is what grants rights, from either side of the
+        relation (User.roles or Role.users). A delegate with `roles.edit` may
+        assign roles to others, never to themself, and never from the Role side.
+        """
         if getattr(request.user, "is_admin", False):
             return True
-        return bool(self._can(request, "roles", "edit"))
+        if type(item).__name__ == "Role":
+            return getattr(rel, "target_model_name", None) != self.app.config.get(
+                "AUTH_MODEL", "User"
+            )
+        if not is_role_relation(name, rel):
+            return True
+        return not editing_self and bool(self._can(request, "roles", "edit"))
 
     def _extract_raw_form_values(self, request: Any, key: str) -> list[Any]:
         if hasattr(request.form, "getlist"):
@@ -1784,25 +1956,11 @@ class CRUDViewsMixin:
         ]
         return list(dict.fromkeys(ids))
 
-    def _check_self_role_removal(self, request: Any, ids: list[int]) -> bool:
-        if not ids:
-            request.flash(
-                "error",
-                self.t(
-                    request,
-                    "You cannot remove all your roles. Keep at least one role to maintain access.",
-                ),
-            )
-            return True
-        return False
-
     def _safe_sync(self, item: Any, name: str, ids: list[int]) -> None:
         try:
             item.sync(name, ids)
         except Exception as e:
-            import logging
-
-            logging.getLogger(__name__).error(
+            logger.error(
                 "Failed to sync relation '%s' for %s #%s: %s",
                 name,
                 type(item).__name__,
@@ -1810,24 +1968,38 @@ class CRUDViewsMixin:
                 e,
             )
 
-    def _is_roles_self(self, editing_self: bool, name: str) -> bool:
-        if not editing_self:
-            return False
-        return name == "roles"
-
     def _sync_single_relation(
-        self, request: Any, item: Any, name: str, editing_self: bool
+        self, request: Any, item: Any, name: str, rel: Any, editing_self: bool
     ) -> None:
-        if not self._is_role_sync_authorized(request, name, editing_self):
+        if not self._is_role_sync_authorized(request, item, name, rel, editing_self):
             return
 
         ids = self._parse_relation_ids(request, name)
-
-        if self._is_roles_self(editing_self, name):
-            if self._check_self_role_removal(request, ids):
+        if is_role_relation(name, rel):
+            if editing_self and not ids:
+                self._refuse_self_role_removal(request, name)
                 return
+            ids = self._assignable_roles(request, item, name, ids)
 
         self._safe_sync(item, name, ids)
+
+    @staticmethod
+    def _assignable_roles(request: Any, item: Any, name: str, ids: list) -> list[int]:
+        current = [r.id for r in getattr(item, name, [])]
+        return assignable_role_ids(request.user, ids, current)
+
+    def _refuse_self_role_removal(self, request: Any, name: str) -> None:
+        # The widget is hidden on one's own account: no value at all means "not
+        # submitted", which is not worth an error.
+        if f"m2m_{name}" not in request.form:
+            return
+        request.flash(
+            "error",
+            self.t(
+                request,
+                "You cannot remove all your roles. Keep at least one role to maintain access.",
+            ),
+        )
 
     def _is_editing_self_user(self, request: Any, model: Any, item: Any) -> bool:
         auth_name = self.app.config.get("AUTH_MODEL", "User")
@@ -1844,7 +2016,7 @@ class CRUDViewsMixin:
 
         for name, rel in getattr(model, "_relations", {}).items():
             if rel.type == "BelongsToMany":
-                self._sync_single_relation(request, item, name, editing_self)
+                self._sync_single_relation(request, item, name, rel, editing_self)
 
     def _handle_save_redirect(self, request: Any, slug: str, item_id: Any) -> None:
         if request.form.get("_save_add"):
@@ -1896,6 +2068,13 @@ class CRUDViewsMixin:
         if owner_field and not getattr(item, owner_field, None):
             setattr(item, owner_field, getattr(user, "id", None))
 
+    def _save_crash(self, request: Any, entry: dict[str, Any]) -> dict[str, str]:
+        """Log the active exception; the user only gets a generic message."""
+        logger.exception("Admin save failed on %s", entry["slug"])
+        return {
+            "_": self.t(request, "An unexpected error occurred. See the server logs.")
+        }
+
     def _create(self, request: Any, entry: dict[str, Any]) -> Any:
         try:
             item = entry["model"]()
@@ -1915,12 +2094,9 @@ class CRUDViewsMixin:
                 )
         except RedirectException:
             raise
-        except Exception as e:
+        except Exception:
             return self._edit_form(
-                request,
-                entry,
-                entry["model"](),
-                errors={"_": f"Server crash: {str(e)}"},
+                request, entry, entry["model"](), errors=self._save_crash(request, entry)
             )
 
     def _has_privilege_diff(self, diff: dict[str, Any]) -> bool:
@@ -1985,8 +2161,7 @@ class CRUDViewsMixin:
                 )
         except RedirectException:
             raise
-        except Exception as e:
-            traceback.print_exc()
+        except Exception:
             return self._edit_form(
-                request, entry, item, errors={"_": f"Server crash: {str(e)}"}
+                request, entry, item, errors=self._save_crash(request, entry)
             )

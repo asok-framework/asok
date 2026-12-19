@@ -273,9 +273,10 @@ class MySQLEngine(BaseEngine):
         return res[0]["cnt"] > 0 if res else False
 
     def get_table_columns(self, table_name: str) -> List[str]:
-        sql = "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?"
+        sql = "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?"
         rows = self.execute(sql, (table_name,))
-        return [row["column_name"] for row in rows]
+        # The alias matters: MySQL 8 names the column COLUMN_NAME without it.
+        return [row["name"] for row in rows]
 
     # MySQL/MariaDB default minimum full-text word length (innodb_ft_min_token_size)
     _FT_MIN_WORD_LEN: int = 3

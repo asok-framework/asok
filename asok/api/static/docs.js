@@ -300,7 +300,7 @@ function initNavigation() {
                         if (href === `#${id}`) {
                             item.classList.add('active');
                             // Smooth scroll into view inside the sidebar
-                            item.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                            item.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'nearest' });
                         } else {
                             item.classList.remove('active');
                         }

@@ -9,6 +9,7 @@ from asok.auth import BearerToken, MagicLink, OAuth
 from asok.cache import default_cache
 from asok.exceptions import RedirectException
 from asok.orm import MODELS_REGISTRY
+from asok.orm.tenant import get_tenant_key
 
 
 def _parse_user_roles(user_roles: Any) -> list[str]:
@@ -24,6 +25,39 @@ def _has_matching_role(user_roles: list[str], roles: tuple[str, ...]) -> bool:
         if r in user_roles:
             return True
     return False
+
+
+def session_matches_tenant(app: Any, sess: Any) -> bool:
+    """Tell whether a session was opened in the tenant that is active now.
+
+    SECURITY: user ids are only unique inside one tenant database, and the client
+    chooses the tenant (header, query, host). Without this check, user 1 of one
+    tenant becomes user 1 of any other. Set TENANT_SHARED_SESSIONS=True only when
+    every tenant shares the same users table.
+    """
+    if (getattr(app, "config", None) or {}).get("TENANT_SHARED_SESSIONS"):
+        return True
+    return sess.get("_tenant") == get_tenant_key()
+
+
+def session_belongs_to(app: Any, session: Any, uid: int) -> bool:
+    """True if a stored session is that user's, in the current tenant."""
+    if not session or session.get("user_id") != uid:
+        return False
+    return session_matches_tenant(app, session)
+
+
+def _find_account(user_model: Any, **criteria: Any) -> Optional[Any]:
+    """Load the account signing in, honouring a ``find`` the model overrides.
+
+    The model's own global scopes are skipped: one that reads ``request.user``
+    would call itself while that very user is being loaded.
+    """
+    from ..orm import Model
+
+    if getattr(user_model.find, "__func__", None) is not Model.find.__func__:
+        return user_model.find(**criteria)
+    return user_model._find_unscoped(**criteria)
 
 
 class AuthMixin:
@@ -51,6 +85,7 @@ class AuthMixin:
         self.session.pop("_logged_out_at", None)
 
         self.session["user_id"] = user.id
+        self.session["_tenant"] = get_tenant_key()
         self.session["_created_at"] = now
         self.session["_last_seen"] = now
 
@@ -61,8 +96,7 @@ class AuthMixin:
         # SECURITY: Rotate CSRF token to prevent CSRF token fixation
         self.csrf_token_value = secrets.token_hex(32)
 
-        self._user_instance = user
-        self._auth_resolved = True
+        self._cache_user(user)
 
     def has_role(self: Any, *roles: str) -> bool:
         """Check if current user has any of the given roles."""
@@ -168,7 +202,7 @@ class AuthMixin:
         if self._check_rate_limit_and_incr(rate_limit_key):
             return None
 
-        user = user_model.find(**credentials)
+        user = _find_account(user_model, **credentials)
         if self._verify_and_login_user(user, password_field, password, rate_limit_key):
             return user
 
@@ -203,7 +237,9 @@ class AuthMixin:
         try:
             user_id = self.session.get("user_id")
             if user_id:
-                return user_id
+                app_ref = self.environ.get("asok.app")
+                matches = session_matches_tenant(app_ref, self.session)
+                return user_id if matches else None
         except Exception:
             pass
         return self._resolve_user_id_from_cookie()
@@ -237,7 +273,7 @@ class AuthMixin:
         app_ref = self.environ.get("asok.app")
         if app_ref and hasattr(app_ref, "_session_store"):
             sess_data = app_ref._session_store.load(sid)
-            if sess_data and sess_data.get("user_id") == uid:
+            if session_belongs_to(app_ref, sess_data, uid):
                 return uid
         return None
 
@@ -248,7 +284,7 @@ class AuthMixin:
         _logger = _logging.getLogger("asok.security")
         try:
             uid = int(user_id)
-            user = user_model.find(id=uid)
+            user = _find_account(user_model, id=uid)
             if not user:
                 _logger.warning(
                     "User ID %d found in session but user doesn't exist (deleted?)",
@@ -295,23 +331,30 @@ class AuthMixin:
     @property
     def user(self: Any) -> Optional[Any]:
         """Get the authenticated User instance for this request."""
-        if self._auth_resolved:
+        if self._is_user_cached():
             return self._user_instance
 
         user_model = MODELS_REGISTRY.get(self._get_auth_model_name())
-        if not user_model:
-            self._auth_resolved = True
-            return None
+        user_id = self._resolve_user_id() if user_model else None
+        user = self._load_user_by_id(user_id, user_model) if user_id else None
+        self._cache_user(user)
+        # Resolved from the session, so only valid for the tenant active now
+        # (a hook may read request.user before the tenant middleware runs).
+        self._user_tenant = (get_tenant_key(),)
+        return user
 
-        user_id = self._resolve_user_id()
-        if user_id:
-            self._user_instance = self._load_user_by_id(user_id, user_model)
+    def _is_user_cached(self: Any) -> bool:
+        if not self._auth_resolved:
+            return False
+        tenant = getattr(self, "_user_tenant", None)
+        return tenant is None or tenant == (get_tenant_key(),)
 
+    def _cache_user(self: Any, user: Optional[Any]) -> None:
+        self._user_instance = user
+        self._user_tenant = None
         self._auth_resolved = True
-        return self._user_instance
 
     @user.setter
     def user(self: Any, value: Optional[Any]) -> None:
         """Set the authenticated user instance."""
-        self._user_instance = value
-        self._auth_resolved = True
+        self._cache_user(value)

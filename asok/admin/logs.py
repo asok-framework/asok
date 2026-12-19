@@ -4,21 +4,48 @@ import json
 from typing import Any
 
 from ..orm import MODELS_REGISTRY
+from .privileges import PRIVILEGE_FIELDS, is_secret_column
 from .utils import _display
+
+
+class _MaskedValue:
+    """Compares like the value it wraps, but prints as ``***``."""
+
+    def __init__(self, value: Any):
+        self._value = value
+
+    def __eq__(self, other: Any) -> bool:
+        return isinstance(other, _MaskedValue) and self._value == other._value
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __str__(self) -> str:
+        return "***" if self._value else ""
+
+
+def _is_secret_field(name: str, field: Any) -> bool:
+    if name in PRIVILEGE_FIELDS:
+        return False
+    return is_secret_column(name, field) or getattr(field, "is_encrypted", False)
 
 
 class LogMixin:
     """Mixin for audit logging in Asok Admin."""
 
     def _snapshot(self, item: Any) -> dict[str, Any]:
-        """Capture field values for diff computation. Skips passwords."""
+        """Capture field values for diff computation.
+
+        Passwords are skipped. Hidden and encrypted fields are masked: the log
+        says that they changed, never what they contain.
+        """
         if not item:
             return {}
         snap = {}
         for name, field in item._fields.items():
             if getattr(field, "is_password", False):
                 continue
-            snap[name] = getattr(item, name, None)
+            val = getattr(item, name, None)
+            snap[name] = _MaskedValue(val) if _is_secret_field(name, field) else val
         return snap
 
     def _diff(

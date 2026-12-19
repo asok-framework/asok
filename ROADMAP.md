@@ -22,7 +22,7 @@ Major scaling, concurrency and observability release introducing multi-server We
 
 **Distributed Tracing & Observability:**
 - **W3C TraceContext & OpenTelemetry (`asok.core.tracing`, `asok.middleware.TracingMiddleware`)**: Standard distributed tracing propagating `traceparent`, `X-Trace-ID`, and `X-Span-ID` with zero external dependencies and OTel-compliant JSON exports.
-- **Built-in Prometheus Metrics**: Zero-dependency, thread-safe `/metrics` text exposition endpoint with latency tracking and active WebSocket connections gauge.
+- **Built-in Prometheus Metrics**: Zero-dependency, thread-safe `/metrics` text exposition endpoint with latency tracking and active WebSocket connections gauge. Outside `DEBUG` it answers 404 until `METRICS_TOKEN` (or `METRICS_PUBLIC`) is set.
 - **Healthcheck Probes**: Health probe endpoints (`/health`, `/healthz`, `/__health`) validating database and cache connectivity.
 - **Slow Query Alerting**: Automatic configurable warning logs (`SLOW_QUERY_THRESHOLD_MS`) and query duration telemetry across SQLite, PostgreSQL, and MySQL.
 

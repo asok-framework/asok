@@ -43,6 +43,11 @@
   };
 
   // Match current path against pattern
+  // A malformed escape such as "/a%" must not stop the router.
+  const safeDecode = (value) => {
+    try { return decodeURIComponent(value); } catch (_) { return value; }
+  };
+
   const matchPattern = (pattern, path) => {
     const normPath = path.replace(/\/$/, '') || '/';
     const { regex, keys } = parsePattern(pattern);
@@ -51,7 +56,7 @@
     const params = {};
     keys.forEach((key, idx) => {
       if (key !== '__proto__' && key !== 'constructor' && key !== 'prototype') {
-        params[key] = decodeURIComponent(match[idx + 1]);
+        params[key] = safeDecode(match[idx + 1]);
       }
     });
     return params;
@@ -445,7 +450,8 @@
     updateRouter();
     if (!window.location.hash && window.scrollY > 0) {
       requestAnimationFrame(() => {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        window.scrollTo({ top: 0, behavior: reduced ? 'auto' : 'smooth' });
       });
     }
   };

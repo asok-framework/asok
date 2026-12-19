@@ -198,9 +198,11 @@
           </button>
         {% endif %}
         {% if item and item.id and can_add and user_can_add %}
-          <a href="{{ admin_prefix }}/{{ slug }}/{{ item.id }}/clone" class="btn btn-default" data-spa>
+          <button type="submit" formnovalidate
+                  formaction="{{ admin_prefix }}/{{ slug }}/{{ item.id }}/clone"
+                  class="btn btn-default">
             {{ icon('copy', 14) }} <span style="margin-left:4px">{{ t('Clone') }}</span>
-          </a>
+          </button>
         {% endif %}
       </div>
       <div>

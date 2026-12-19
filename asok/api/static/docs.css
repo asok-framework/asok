@@ -21,6 +21,7 @@
 /* Light Theme */
 :root[data-theme="light"],
 :root {
+  color-scheme: light;
   --app-bg: #F9FAFB;
   --sidebar-bg: #FFFFFF;
   --surface: #FFFFFF;
@@ -56,6 +57,7 @@
 
 /* Dark Theme */
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --app-bg: #030712;
   --sidebar-bg: #030712;
   --surface: #111827;
@@ -784,5 +786,41 @@ pre {
 
   .content-area {
     padding: 0 24px;
+  }
+}
+
+/* Reduced motion: keep the fades, drop the movement. */
+@media (prefers-reduced-motion: reduce) {
+  @keyframes slideDown {
+    from {
+      opacity: 0;
+    }
+
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes slideUp {
+    from {
+      opacity: 0;
+    }
+
+    to {
+      opacity: 1;
+    }
+  }
+
+  html {
+    scroll-behavior: auto;
+  }
+
+  .nav-item:hover,
+  .nav-item.active,
+  .theme-toggle:hover,
+  .operation-card:hover,
+  .operation-card:target,
+  .btn-primary:hover {
+    transform: none;
   }
 }

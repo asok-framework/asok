@@ -36,25 +36,25 @@
   style="display:grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap:16px; margin-bottom:24px;">
   <div class="card stat-card">
     <span class="stat-label">{{ t('High Priority') }}</span>
-    <span class="stat-value">{{ counts.high }}</span>
+    <span class="stat-value">{{ counts.high if queue_status == 'ok' else '—' }}</span>
   </div>
   <div class="card stat-card">
     <span class="stat-label">{{ t('Default Queue') }}</span>
-    <span class="stat-value">{{ counts.default }}</span>
+    <span class="stat-value">{{ counts.default if queue_status == 'ok' else '—' }}</span>
   </div>
   <div class="card stat-card">
     <span class="stat-label">{{ t('Low Priority') }}</span>
-    <span class="stat-value">{{ counts.low }}</span>
+    <span class="stat-value">{{ counts.low if queue_status == 'ok' else '—' }}</span>
   </div>
   <div class="card stat-card">
     <span class="stat-label">{{ t('Delayed Tasks') }}</span>
-    <span class="stat-value">{{ counts.delayed }}</span>
+    <span class="stat-value">{{ counts.delayed if queue_status == 'ok' else '—' }}</span>
   </div>
   <div class="card stat-card"
     {% if counts.dlq > 0 %}style="border-color: rgba(220, 38, 38, 0.4); background: var(--danger-pale);"{% endif %}>
     <span class="stat-label" {% if counts.dlq > 0 %}style="color: var(--danger-fg);"{% endif %}>{{ t('Dead Letter Queue') }}</span>
     <span class="stat-value" {% if counts.dlq > 0 %}style="color: var(--danger);"{% endif %}>
-      {{ counts.dlq }}
+      {{ '—' if queue_status == 'unavailable' else counts.dlq }}
     </span>
   </div>
 </div>
@@ -129,6 +129,16 @@
       </tbody>
     </table>
   </div>
+  {% elif queue_status == 'unavailable' %}
+  <div class="empty-state" style="padding:64px 20px;" role="alert">
+    <div style="color:var(--danger); margin-bottom:14px; display:inline-flex; align-items:center; justify-content:center;">
+      {{ icon('alert-triangle', 48) }}
+    </div>
+    <p class="empty-title" style="margin-bottom:6px;">{{ t('Redis is not responding') }}</p>
+    <p class="muted" style="margin:0 auto; font-size:0.9rem; max-width:480px;">
+      {{ t('The queues cannot be read and new tasks cannot be added. Check the Redis server and its address (ASOK_REDIS_URL).') }}
+    </p>
+  </div>
   {% else %}
   <div class="empty-state" style="padding:64px 20px;">
     <div style="color:var(--success); margin-bottom:14px; display:inline-flex; align-items:center; justify-content:center;">
@@ -136,7 +146,10 @@
     </div>
     <p class="empty-title" style="margin-bottom:6px;">{{ t('No failed jobs') }}</p>
     <p class="muted" style="margin:0 auto; font-size:0.9rem; max-width:480px;">
-      {{ t('The Dead Letter Queue is currently empty. All background workers are healthy.') }}
+      {{ t('The Dead Letter Queue is currently empty.') }}
+      {% if queue_status == 'local' %}
+      {{ t('Tasks run inside the web server, without a queue. Only the failures of this process since its last restart are listed here.') }}
+      {% endif %}
     </p>
   </div>
   {% endif %}

@@ -75,7 +75,6 @@ _SQL_RESERVED_WORDS = {
     "RESTRICT",
     "SET",
     "NO",
-    "ACTION",
     "PRAGMA",
     "TRANSACTION",
     "BEGIN",
@@ -130,6 +129,16 @@ def validate_sql_identifier(name: str, context: str = "identifier") -> str:
         )
 
     return name
+
+
+# "!" rather than a backslash: MySQL treats "\\" as a string escape while
+# SQLite and PostgreSQL don't, so no single backslash literal works on all three.
+LIKE_ESCAPE_CLAUSE = " ESCAPE '!'"
+
+
+def escape_like(value: Any) -> str:
+    """Escape LIKE wildcards; pair the pattern with ``LIKE_ESCAPE_CLAUSE``."""
+    return str(value).replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
 def convert_sql_to_text(obj: Any) -> str:

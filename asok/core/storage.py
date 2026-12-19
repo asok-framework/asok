@@ -50,7 +50,6 @@ class LocalStorage(BaseStorage):
         dest_dir = (
             os.path.join(self.base_dir, upload_to) if upload_to else self.base_dir
         )
-        os.makedirs(dest_dir, exist_ok=True)
         dest_path = os.path.join(dest_dir, filename)
 
         # SECURITY: Prevent path traversal attacks
@@ -59,14 +58,15 @@ class LocalStorage(BaseStorage):
         if os.path.commonpath([resolved_dest, resolved_base]) != resolved_base:
             raise ValueError(f"Path traversal blocked: {filename}")
 
-        with open(resolved_dest, "wb") as f:
-            f.write(content)
-
-        # SECURITY: Set restrictive permissions
+        os.makedirs(os.path.dirname(resolved_dest), exist_ok=True)
+        # SECURITY: restrictive permissions, set before any byte is written:
         # 0o600 = rw------- (owner can read/write only)
         # 0o644 = rw-r--r-- (owner can read/write, public read)
-        chmod = 0o600 if private else 0o644
-        os.chmod(resolved_dest, chmod)
+        mode = 0o600 if private else 0o644
+        fd = os.open(resolved_dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "wb") as f:
+            os.chmod(resolved_dest, mode)
+            f.write(content)
         return resolved_dest
 
     def url(self, filename: str, upload_to: str = "") -> str:

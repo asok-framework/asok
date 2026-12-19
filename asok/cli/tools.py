@@ -5,10 +5,10 @@ import platform as _p
 import shutil
 import subprocess
 import tarfile
-import urllib.request
 import zipfile
 from io import BytesIO
 
+from .downloads import fetch_verified, install_file, matches_checksum
 from .style import Style
 
 TAILWIND_VERSION = "4.3.5"
@@ -90,17 +90,6 @@ def _read_current_tailwind_version(version_path: str) -> str | None:
     return None
 
 
-def _download_tailwind(url: str, bin_path: str, suffix: str) -> None:
-    if not url.startswith("https://"):
-        raise RuntimeError("Security error: only HTTPS downloads are allowed")
-    try:
-        urllib.request.urlretrieve(url, bin_path)
-    except Exception as e:
-        raise RuntimeError(f"Download failed from {url}: {e}")
-    if not suffix.endswith(".exe"):
-        os.chmod(bin_path, 0o755)
-
-
 def tailwind_install(root: str, verbose: bool = True) -> str:
     """Download the pinned Tailwind binary into .asok/bin/ if missing or outdated."""
     suffix = _tailwind_platform_suffix()
@@ -121,7 +110,8 @@ def tailwind_install(root: str, verbose: bool = True) -> str:
     )
     _log_info(f"  Downloading Tailwind v{TAILWIND_VERSION} ({suffix})...", verbose)
 
-    _download_tailwind(url, bin_path, suffix)
+    content = fetch_verified(url, f"tailwindcss@{TAILWIND_VERSION}/{suffix}")
+    install_file(bin_path, content, executable=True)
 
     with open(version_path, "w") as f:
         f.write(TAILWIND_VERSION)
@@ -412,40 +402,30 @@ def _is_image_installed(bin_path: str, ver_file: str) -> bool:
         return False
 
 
-def _extract_webp_zip(buf: BytesIO, bin_path: str) -> None:
-    with zipfile.ZipFile(buf) as z:
+def _find_in_zip(archive: bytes, filename: str) -> bytes | None:
+    with zipfile.ZipFile(BytesIO(archive)) as z:
         for name in z.namelist():
-            if name.endswith("cwebp.exe"):
-                with open(bin_path, "wb") as f:
-                    f.write(z.read(name))
-                break
+            if name.endswith(f"/{filename}"):
+                return z.read(name)
+    return None
 
 
-def _extract_webp_tar(buf: BytesIO, bin_path: str) -> None:
-    with tarfile.open(fileobj=buf, mode="r:gz") as t:
+def _find_in_tar(archive: bytes, filename: str) -> bytes | None:
+    with tarfile.open(fileobj=BytesIO(archive), mode="r:gz") as t:
         for member in t.getmembers():
-            if member.name.endswith("/cwebp"):
-                f = t.extractfile(member)
-                if f:
-                    with open(bin_path, "wb") as f_out:
-                        f_out.write(f.read())
-                    os.chmod(bin_path, 0o755)
-                break
+            if member.isfile() and member.name.endswith(f"/{filename}"):
+                return t.extractfile(member).read()
+    return None
 
 
-def _download_webp_buf(url: str) -> BytesIO:
-    try:
-        resp = urllib.request.urlopen(url)
-        return BytesIO(resp.read())
-    except Exception as e:
-        raise RuntimeError(f"Download failed from {url}: {e}")
-
-
-def _extract_webp_archive(ext: str, buf: BytesIO, bin_path: str) -> None:
-    if ext == "zip":
-        _extract_webp_zip(buf, bin_path)
-    else:
-        _extract_webp_tar(buf, bin_path)
+def _install_from_archive(archive: bytes, is_zip: bool, bin_path: str) -> None:
+    """Install the binary named like ``bin_path`` out of a verified archive."""
+    filename = os.path.basename(bin_path)
+    find = _find_in_zip if is_zip else _find_in_tar
+    content = find(archive, filename)
+    if content is None:
+        raise RuntimeError(f"{filename} not found in the downloaded archive")
+    install_file(bin_path, content, executable=True)
 
 
 def image_install(root: str, verbose: bool = True) -> str:
@@ -469,8 +449,8 @@ def image_install(root: str, verbose: bool = True) -> str:
 
     _log_info(f"  Downloading libwebp v{IMAGE_VERSION} ({os_suffix})...", verbose)
 
-    buf = _download_webp_buf(url)
-    _extract_webp_archive(ext, buf, bin_path)
+    archive = fetch_verified(url, f"libwebp@{IMAGE_VERSION}/{os_suffix}")
+    _install_from_archive(archive, ext == "zip", bin_path)
 
     with open(ver_file, "w") as f:
         f.write(IMAGE_VERSION)
@@ -509,12 +489,20 @@ def _try_delete_original(path: str, delete_originals: bool) -> None:
             pass
 
 
+def _has_fresh_webp(path: str) -> bool:
+    """True when the optimized copy exists and is not older than the image."""
+    try:
+        return os.path.getmtime(path + ".webp") >= os.path.getmtime(path)
+    except OSError:
+        return False
+
+
 def _optimize_single_file(path: str, root: str, delete_originals: bool) -> bool:
     from ..utils.image import is_image, optimize_image
 
     if not is_image(path):
         return False
-    if os.path.exists(path + ".webp"):
+    if _has_fresh_webp(path):
         _try_delete_original(path, delete_originals)
         return False
 
@@ -540,16 +528,17 @@ def image_optimize_all(root: str, delete_originals: bool = False) -> None:
     Style.success(f"Optimized {count} image(s)")
 
 
-def _esbuild_binary_path(root: str) -> str:
+def _local_esbuild_path(root: str) -> str:
     suffix = _tailwind_platform_suffix()
     name = "esbuild.exe" if suffix.endswith(".exe") else "esbuild"
-    local_bin = os.path.join(root, ".asok", "bin", name)
+    return os.path.join(root, ".asok", "bin", name)
+
+
+def _esbuild_binary_path(root: str) -> str:
+    local_bin = _local_esbuild_path(root)
     if os.path.isfile(local_bin):
         return local_bin
-    system_bin = shutil.which(name)
-    if system_bin:
-        return system_bin
-    return local_bin
+    return shutil.which(os.path.basename(local_bin)) or local_bin
 
 
 def _is_assets_installed(bin_path: str, ver_file: str) -> bool:
@@ -562,18 +551,6 @@ def _is_assets_installed(bin_path: str, ver_file: str) -> bool:
         return False
 
 
-def _extract_esbuild(buf: BytesIO, bin_path: str) -> None:
-    with tarfile.open(fileobj=buf, mode="r:gz") as t:
-        for member in t.getmembers():
-            if member.name.endswith("/esbuild") or member.name.endswith("/esbuild.exe"):
-                f = t.extractfile(member)
-                if f:
-                    with open(bin_path, "wb") as f_out:
-                        f_out.write(f.read())
-                    os.chmod(bin_path, 0o755)
-                break
-
-
 def assets_install(root: str, verbose: bool = True) -> str:
     """Download and extract esbuild binary from npm registry."""
     key = (_p.system(), _p.machine())
@@ -583,7 +560,8 @@ def assets_install(root: str, verbose: bool = True) -> str:
 
     bin_dir = os.path.join(root, ".asok", "bin")
     os.makedirs(bin_dir, exist_ok=True)
-    bin_path = _esbuild_binary_path(root)
+    # Never the esbuild found on the PATH: it would be overwritten.
+    bin_path = _local_esbuild_path(root)
     ver_file = os.path.join(bin_dir, "assets_version.txt")
 
     if _is_assets_installed(bin_path, ver_file):
@@ -593,12 +571,8 @@ def assets_install(root: str, verbose: bool = True) -> str:
     url = f"https://registry.npmjs.org/@esbuild/{npm_pkg}/-/{npm_pkg}-{ASSETS_VERSION}.tgz"
     _log_info(f"  Downloading Esbuild v{ASSETS_VERSION} ({npm_pkg})...", verbose)
 
-    try:
-        resp = urllib.request.urlopen(url)
-        buf = BytesIO(resp.read())
-        _extract_esbuild(buf, bin_path)
-    except Exception as e:
-        raise RuntimeError(f"Download failed from {url}: {e}")
+    archive = fetch_verified(url, f"esbuild@{ASSETS_VERSION}/{npm_pkg}")
+    _install_from_archive(archive, False, bin_path)
 
     with open(ver_file, "w") as f:
         f.write(ASSETS_VERSION)
@@ -674,6 +648,13 @@ def graphql_assets_installed() -> bool:
     )
 
 
+def _is_graphiql_asset_valid(dest: str, filename: str) -> bool:
+    if not os.path.isfile(dest):
+        return False
+    with open(dest, "rb") as f:
+        return matches_checksum(f"graphiql/{filename}", f.read())
+
+
 def graphql_install(verbose: bool = True) -> None:
     """Download GraphiQL playground assets into asok/api/static/graphiql/."""
     os.makedirs(_GRAPHIQL_STATIC_DIR, exist_ok=True)
@@ -681,16 +662,11 @@ def graphql_install(verbose: bool = True) -> None:
     Style.heading("INSTALLING GRAPHIQL ASSETS")
     for i, (filename, url) in enumerate(_GRAPHIQL_ASSETS.items(), 1):
         dest = os.path.join(_GRAPHIQL_STATIC_DIR, filename)
-        if os.path.isfile(dest):
+        if _is_graphiql_asset_valid(dest, filename):
             _log_info(f"  [{i}/{total}] {filename} already present, skipping", verbose)
             continue
         _log_info(f"  [{i}/{total}] Downloading {filename}...", verbose)
-        if not url.startswith("https://"):
-            raise RuntimeError(f"Security error: only HTTPS downloads allowed ({url})")
-        try:
-            urllib.request.urlretrieve(url, dest)
-        except Exception as e:
-            raise RuntimeError(f"Failed to download {filename}: {e}")
+        install_file(dest, fetch_verified(url, f"graphiql/{filename}"))
     Style.success("GraphiQL assets installed → asok/api/static/graphiql/")
 
 

@@ -24,7 +24,7 @@ class OpenAPIGenerator:
                 "title": app.config.get(
                     "API_TITLE", app.config.get("PROJECT_NAME", "Asok API")
                 ),
-                "version": app.config.get("VERSION", getattr(app, "version", "0.8.1")),
+                "version": app.config.get("VERSION", getattr(app, "version", "0.8.2")),
                 "description": app.config.get(
                     "API_DESCRIPTION",
                     "A sleek, automatically generated reference for your Asok API endpoints.",

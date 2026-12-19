@@ -12,6 +12,22 @@ from .server import _find_project_root
 from .style import Style
 
 
+def _class_name(name: str) -> str:
+    """``blog-post``, ``blog_post`` and ``BlogPost`` all give ``BlogPost``."""
+    parts = name.replace("-", "_").split("_")
+    return "".join(part[:1].upper() + part[1:] for part in parts)
+
+
+def _is_valid_class_source(name, label: str) -> bool:
+    """The name becomes a Python class: it must also be a valid identifier."""
+    if not _is_valid_scaffold_name(name, label):
+        return False
+    if _class_name(name).isidentifier():
+        return True
+    Style.error(f"{label.capitalize()} name must start with a letter")
+    return False
+
+
 def _is_valid_scaffold_name(name, label: str) -> bool:
     """SECURITY: refuse names that could trigger path traversal or shell tricks."""
     if not _check_name_basics(name, label):
@@ -48,18 +64,18 @@ def _check_name_basics(name, label: str) -> bool:
 
 def make_model(name: str) -> None:
     """Generate a model file in src/models/."""
-    if not _is_valid_scaffold_name(name, "model"):
+    if not _is_valid_class_source(name, "model"):
         return
     os.makedirs("src/models", exist_ok=True)
     _ensure_init_py("src/models")
-    filename = f"src/models/{name.lower()}.py"
+    filename = f"src/models/{name.lower().replace('-', '_')}.py"
     if os.path.exists(filename):
         print(f"  {filename} already exists.")
         return
     content = f"""\
 from asok import Model, Field
 
-class {name.capitalize()}(Model):
+class {_class_name(name)}(Model):
     name = Field.String()
     created_at = Field.CreatedAt()
     updated_at = Field.UpdatedAt()
@@ -117,7 +133,11 @@ def make_migration(name: str) -> None:
 
 def _do_make_migration(name: str, mig_dir: str) -> None:
     mig_files = _existing_migration_files(mig_dir)
-    historical_state = _reconstruct_historical_state(mig_dir, mig_files)
+    try:
+        historical_state = _reconstruct_historical_state(mig_dir, mig_files)
+    except BrokenMigrationError as e:
+        Style.error(str(e))
+        return
 
     from asok.orm import MODELS_REGISTRY
     from asok.orm.migrations.state import ProjectState
@@ -187,6 +207,10 @@ def _is_versioned_migration_file(f: str) -> bool:
     return f.endswith(".py") and f[:4].isdigit()
 
 
+class BrokenMigrationError(Exception):
+    """An existing migration cannot be loaded, so the history is unknown."""
+
+
 def _classify_migrations(mig_dir: str, mig_files: list[str]) -> tuple[list, list]:
     import importlib.util as _ilu
 
@@ -200,8 +224,11 @@ def _classify_migrations(mig_dir: str, mig_files: list[str]) -> tuple[list, list
             spec = _ilu.spec_from_file_location(name, filepath)
             mod = _ilu.module_from_spec(spec)
             spec.loader.exec_module(mod)
-        except Exception:
-            continue
+        except Exception as e:
+            # Skipping it would regenerate changes that were already migrated.
+            raise BrokenMigrationError(
+                f"Cannot load migration {f}: {e}. Fix it before creating a new one."
+            ) from e
 
         if hasattr(mod, "Migration"):
             class_migrations.append((name, mod.Migration))
@@ -707,14 +734,14 @@ def _write_page_html(page_dir: str, name: str) -> None:
 
 def make_component(name: str) -> None:
     """Generate a high-level UI component in src/components/."""
-    if not _is_valid_scaffold_name(name, "component"):
+    if not _is_valid_class_source(name, "component"):
         return
     os.makedirs("src/components", exist_ok=True)
     filename = f"src/components/{name.lower()}.py"
     if os.path.exists(filename):
         print(f"  {filename} already exists.")
         return
-    class_name = "".join(x.capitalize() for x in name.replace("-", "_").split("_"))
+    class_name = _class_name(name)
     content = f"""\
 from asok.component import Component
 

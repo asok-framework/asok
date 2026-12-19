@@ -29,6 +29,10 @@
     let pendingSwapTime = null;
     let pendingSwapUrl = null;
 
+    // Paths, state and SQL come from the page or the URL: escape them before innerHTML
+    const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+    const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ESCAPES[c]);
+
     const formatTime = (date) => {
         const d = date || new Date();
         const pad = (n) => String(n).padStart(2, '0');
@@ -69,11 +73,11 @@
             if (ev.type === 'error' || ev.status.startsWith('Error')) statusClass = 'asok-time-slow';
 
             html += `<tr>
-                <td style="color:var(--fg-3); font-size:11px;">${ev.time}</td>
-                <td><span class="asok-spa-pill ${badgeClass}">${ev.type}</span></td>
-                <td><div class="asok-query-sql" style="font-size:12px">${ev.target}</div></td>
-                <td style="color:var(--fg-2); font-size:11px;">${ev.blockOrMode}</td>
-                <td style="text-align:right; padding-right:16px"><span class="${statusClass}">${ev.status} ${ev.duration !== '-' ? '(' + ev.duration + ')' : ''}</span></td>
+                <td style="color:var(--fg-3); font-size:11px;">${esc(ev.time)}</td>
+                <td><span class="asok-spa-pill ${badgeClass}">${esc(ev.type)}</span></td>
+                <td><div class="asok-query-sql" style="font-size:12px">${esc(ev.target)}</div></td>
+                <td style="color:var(--fg-2); font-size:11px;">${esc(ev.blockOrMode)}</td>
+                <td style="text-align:right; padding-right:16px"><span class="${statusClass}">${esc(ev.status)} ${ev.duration !== '-' ? '(' + ev.duration + ')' : ''}</span></td>
             </tr>`;
         });
         spaLogRows.innerHTML = html;
@@ -135,19 +139,19 @@
                 <div class="asok-router-grid">
                     <div>
                         <div class="asok-meta-label">Client Path</div>
-                        <div class="asok-meta-value">${pathDisplay}</div>
+                        <div class="asok-meta-value">${esc(pathDisplay)}</div>
                     </div>
                     <div>
                         <div class="asok-meta-label">Extracted Params</div>
-                        <div class="asok-meta-value" style="font-size:12px">${paramsDisplay}</div>
+                        <div class="asok-meta-value" style="font-size:12px">${esc(paramsDisplay)}</div>
                     </div>
                     <div>
                         <div class="asok-meta-label">Query Search</div>
-                        <div class="asok-meta-value" style="font-size:12px">${queryDisplay}</div>
+                        <div class="asok-meta-value" style="font-size:12px">${esc(queryDisplay)}</div>
                     </div>
                     <div>
                         <div class="asok-meta-label">URL Hash</div>
-                        <div class="asok-meta-value" style="font-size:12px">${hashDisplay}</div>
+                        <div class="asok-meta-value" style="font-size:12px">${esc(hashDisplay)}</div>
                     </div>
                 </div>
             `;
@@ -175,7 +179,7 @@
                             const isMatch = window.AsokRouter && window.AsokRouter.matchPattern ? (window.AsokRouter.matchPattern(pattern, currentPath) !== null) : false;
                             const badge = isMatch ? '<span class="asok-route-badge-active">MATCH / ACTIVE</span>' : '<span class="asok-route-badge-inactive">INACTIVE</span>';
                             html += `<div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid rgba(255,255,255,0.04); font-family:var(--font-mono); font-size:12px;">
-                                <span style="color:var(--fg);">${pattern}</span>
+                                <span style="color:var(--fg);">${esc(pattern)}</span>
                                 <div>${badge}</div>
                             </div>`;
                         });
@@ -212,7 +216,7 @@
                     <div class="asok-reactive-dot" style="background:var(--info); box-shadow:0 0 6px var(--info);"></div>
                     <div class="asok-reactive-name">window.Asok.store (${storeKeys.length} properties)</div>
                 </div>
-                <div class="asok-reactive-body">${JSON.stringify(storeObj, null, 2)}</div>
+                <div class="asok-reactive-body">${esc(JSON.stringify(storeObj, null, 2))}</div>
             </div>`;
         }
 
@@ -226,9 +230,9 @@
                     html += `<div class="asok-reactive-card">
                         <div class="asok-reactive-header">
                             <div class="asok-reactive-dot"></div>
-                            <div class="asok-reactive-name">&lt;${el.tagName.toLowerCase()}&gt; #${i + 1} ${models ? '<span style="color:var(--fg-3); font-size:11px;">(models: ' + models + ')</span>' : ''}</div>
+                            <div class="asok-reactive-name">&lt;${el.tagName.toLowerCase()}&gt; #${i + 1} ${models ? '<span style="color:var(--fg-3); font-size:11px;">(models: ' + esc(models) + ')</span>' : ''}</div>
                         </div>
-                        <div class="asok-reactive-body">${JSON.stringify(ctx.state, null, 2)}</div>
+                        <div class="asok-reactive-body">${esc(JSON.stringify(ctx.state, null, 2))}</div>
                     </div>`;
                 }
             });
@@ -243,9 +247,9 @@
                 html += `<div class="asok-reactive-card">
                     <div class="asok-reactive-header">
                         <div class="asok-reactive-dot" style="background:#a855f7; box-shadow:0 0 6px #a855f7;"></div>
-                        <div class="asok-reactive-name">${entry.name || 'LiveComponent'} <span style="color:var(--fg-3);font-size:10px">#${cid}</span></div>
+                        <div class="asok-reactive-name">${esc(entry.name || 'LiveComponent')} <span style="color:var(--fg-3);font-size:10px">#${esc(cid)}</span></div>
                     </div>
-                    <div class="asok-reactive-body">${JSON.stringify(entry.state, null, 2)}</div>
+                    <div class="asok-reactive-body">${esc(JSON.stringify(entry.state, null, 2))}</div>
                 </div>`;
             });
 
@@ -257,9 +261,9 @@
                     html += `<div class="asok-reactive-card">
                         <div class="asok-reactive-header">
                             <div class="asok-reactive-dot" style="background:#a855f7; box-shadow:0 0 6px #a855f7;"></div>
-                            <div class="asok-reactive-name">${compName} <span style="color:var(--fg-3);font-size:10px">#${cid}</span></div>
+                            <div class="asok-reactive-name">${esc(compName)} <span style="color:var(--fg-3);font-size:10px">#${esc(cid)}</span></div>
                         </div>
-                        <div class="asok-reactive-body" style="padding:10px 14px;">Actions: ${actions.length ? actions.join(', ') : 'None detected'}</div>
+                        <div class="asok-reactive-body" style="padding:10px 14px;">Actions: ${actions.length ? esc(actions.join(', ')) : 'None detected'}</div>
                     </div>`;
                 }
             });
@@ -325,8 +329,8 @@
                         row.innerHTML = `
                             <td style="color:var(--fg-3)">${i + 1}</td>
                             <td>
-                                <div class="asok-query-sql">${entry.sql}</div>
-                                <div class="asok-query-params">Params: ${JSON.stringify(entry.params || [])}</div>
+                                <div class="asok-query-sql">${esc(entry.sql)}</div>
+                                <div class="asok-query-params">Params: ${esc(JSON.stringify(entry.params || []))}</div>
                             </td>
                             <td style="text-align:right; padding-right:24px"><span class="${tc}">${duration.toFixed(2)}ms</span></td>
                         `;

@@ -16,6 +16,7 @@ from typing import Any, Optional, Union
 from ..core import Asok
 from ..events import events
 from ..orm import MODELS_REGISTRY, Model
+from ..request.auth import session_belongs_to
 from ..session import Session
 from .connection import Connection, _Route
 from .live import on_live_message
@@ -609,9 +610,7 @@ class WebSocketServer:
         if not (self.app and hasattr(self.app, "_session_store")):
             return None
         sess_data = self.app._session_store.load(sid)
-        if sess_data and sess_data.get("user_id") == uid:
-            return uid
-        return None
+        return uid if session_belongs_to(self.app, sess_data, uid) else None
 
     def on_live_message(self, conn: Connection, text: str) -> None:
         """Handle Live Component updates — ops: join, call, sync."""

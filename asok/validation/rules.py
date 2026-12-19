@@ -91,7 +91,7 @@ def check_unique(val: Any, model_name: str, field_name: str) -> bool:
             f"Model '{model_name}' not found in registry for 'unique' validation rule"
         )
     try:
-        return not model.find(**{field_name: val})
+        return not model._find_unscoped(**{field_name: val})
     except (AttributeError, TypeError, ValueError):
         return False
 

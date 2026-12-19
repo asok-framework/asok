@@ -26,6 +26,12 @@
     'cite', 'longdesc', 'xlink:href'
   ]);
 
+  // SECURITY: attributes the Asok runtime acts on. Kept in untrusted HTML, they
+  // would fire requests carrying the CSRF token or insert remote markup as soon as
+  // Asok.init() scans the sanitized nodes.
+  const RUNTIME_ATTR_PREFIXES = ['asok-', 'data-', 'ws-', 'client'];
+  const isRuntimeAttribute = (name) => RUNTIME_ATTR_PREFIXES.some(p => name.startsWith(p));
+
   const AsokSecurity = {
 
     /**
@@ -51,7 +57,7 @@
         } else {
           Array.from(node.attributes).forEach(attr => {
             const name = attr.name.toLowerCase();
-            if (name.startsWith('on') || !this.isSafeAttribute(attr.name)) {
+            if (name.startsWith('on') || isRuntimeAttribute(name) || !this.isSafeAttribute(attr.name)) {
               node.removeAttribute(attr.name);
             } else if (URL_ATTRS.has(name) && !this.isSafeUrl(attr.value)) {
               node.removeAttribute(attr.name);
@@ -226,7 +232,7 @@
       }
 
       // Validate operation types
-      const validOps = ['render', 'model_event', 'broadcast', 'reload'];
+      const validOps = ['render', 'model_event', 'broadcast', 'reload', 'error'];
       if (validOps.indexOf(data.op) === -1) {
         console.warn('[Asok Security] Unknown WebSocket operation:', data.op);
         return false;
@@ -316,12 +322,17 @@
         'ssn', 'social_security'
       ];
 
+      // Compare whole words, so that "author" or "tokenized" are not flagged
+      // while "user_password", "newPassword" and "api-key" are.
+      const toWords = (name) => '_' + name
+        .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_') + '_';
+
       for (const pair of formData.entries()) {
-        const keyLower = pair[0].toLowerCase();
-        for (let i = 0; i < sensitiveFields.length; i++) {
-          if (keyLower.indexOf(sensitiveFields[i]) !== -1) {
-            return true;
-          }
+        const words = toWords(pair[0]);
+        if (sensitiveFields.some(field => words.includes('_' + field + '_'))) {
+          return true;
         }
       }
 

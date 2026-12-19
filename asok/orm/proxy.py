@@ -14,6 +14,15 @@ def _resolve_slow_threshold(req: Any) -> float:
     return 100.0
 
 
+def _loggable_parameters(req: Any, parameters: Any) -> Any:
+    # SECURITY: parameters carry personal data and password hashes; logs are kept
+    # and shipped elsewhere, so only show them while debugging.
+    app_ref = getattr(req, "environ", {}).get("asok.app") if req else None
+    if app_ref and getattr(app_ref, "config", {}).get("DEBUG"):
+        return parameters
+    return "[hidden]"
+
+
 def record_query_telemetry(
     engine_name: str, req: Any, sql: str, parameters: Any, duration_ms: float
 ) -> None:
@@ -26,7 +35,7 @@ def record_query_telemetry(
             duration_ms,
             threshold,
             sql,
-            parameters,
+            _loggable_parameters(req, parameters),
         )
     try:
         from ..core.metrics import default_metrics

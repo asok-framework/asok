@@ -663,14 +663,14 @@ class TemplateMixin:
         return "\n".join(parts)
 
     def _resolve_webp_path(self: Any, filepath: str, root: str) -> str:
-        """Return a WebP variant of the path if one exists on disk."""
-        candidates = [filepath.rsplit(".", 1)[0] + ".webp", filepath + ".webp"]
-        for webp_path in candidates:
-            full_parts = os.path.join(root, "src/partials", webp_path.lstrip("/"))
-            full_uploads = os.path.join(
-                root, "src/partials/uploads", webp_path.lstrip("/")
-            )
-            if os.path.isfile(full_parts) or os.path.isfile(full_uploads):
+        """Return the optimized copy of the image if it exists on disk.
+
+        Only ``photo.png.webp``, the name the optimizer writes: ``photo.webp`` may
+        be another picture.
+        """
+        webp_path = filepath + ".webp"
+        for folder in ("src/partials", "src/partials/uploads"):
+            if os.path.isfile(os.path.join(root, folder, webp_path.lstrip("/"))):
                 return webp_path
         return filepath
 

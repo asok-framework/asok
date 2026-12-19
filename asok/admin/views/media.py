@@ -5,6 +5,7 @@ import os
 from typing import Any, Optional
 
 from ...exceptions import RedirectException
+from ...utils.image import is_image
 from ..constants import ALLOWED_UPLOAD_MIMES
 
 
@@ -180,6 +181,13 @@ class MediaViewsMixin:
             return False
         return not os.path.islink(full_path)
 
+    @staticmethod
+    def _remove_media_file(path: str) -> None:
+        os.remove(path)
+        # Otherwise the optimized copy would stay online.
+        if is_image(path) and os.path.isfile(path + ".webp"):
+            os.remove(path + ".webp")
+
     def _delete_media(self, request: Any, rel_path: str) -> None:
         self._require_admin(request)
         # Normalize path first to detect encoded or obfuscated traversal attempts
@@ -197,7 +205,7 @@ class MediaViewsMixin:
             return self._forbid(request)
 
         if os.path.isfile(full_path):
-            os.remove(full_path)
+            self._remove_media_file(full_path)
             request.flash("success", self.t(request, "File deleted"))
         else:
             request.flash("error", self.t(request, "File not found"))

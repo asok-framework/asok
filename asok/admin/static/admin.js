@@ -11,6 +11,9 @@
     const X_BLOCK = 'X-Block';
     const X_CSRF = 'X-CSRF-Token';
 
+    const scrollBehavior = () =>
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+
     /**
      * UTILITY: Custom Premium Modal
      */
@@ -32,11 +35,15 @@
         confBtn.textContent = confirmText;
         cancBtn.textContent = cancelText;
 
+        // showModal() makes the page inert, moves the focus and restores it on close
+        if (!modal.open) modal.showModal();
         modal.classList.add('is-visible');
 
         return new Promise((resolve) => {
             const cleanup = (val) => {
                 modal.classList.remove('is-visible');
+                modal.close();
+                modal.removeEventListener('cancel', onCancel);
                 confBtn.removeEventListener('click', onConfirm);
                 cancBtn.removeEventListener('click', onCancel);
                 modal.removeEventListener('click', onOverlay);
@@ -48,6 +55,7 @@
 
             confBtn.addEventListener('click', onConfirm);
             cancBtn.addEventListener('click', onCancel);
+            modal.addEventListener('cancel', onCancel); // Esc key, back gesture
             modal.addEventListener('click', onOverlay);
         });
     }
@@ -108,7 +116,11 @@
         else if (type === 'error') iconSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
         else iconSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
 
-        msg.innerHTML = `${iconSvg}<span>${message}</span>`;
+        // The message can hold record names: insert it as text, never as HTML
+        msg.innerHTML = iconSvg;
+        const label = document.createElement('span');
+        label.textContent = message;
+        msg.appendChild(label);
         if (zone.firstChild) zone.insertBefore(msg, zone.firstChild);
         else zone.appendChild(msg);
         dismissFlash(msg, ttl);
@@ -292,7 +304,7 @@
             }
 
             applySwap(defaultTarget, finalContent, defaultSwap);
-            if (defaultTarget === '#page-body') window.scrollTo({ top: 0, behavior: 'smooth' });
+            if (defaultTarget === '#page-body') window.scrollTo({ top: 0, behavior: scrollBehavior() });
         } else if (!primaryHandled && !defaultTarget) {
             // 3. Global Fallback: Entire Body
             const body = doc.querySelector('#page-body');

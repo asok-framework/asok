@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import warnings
 from typing import Any, Optional, Union
 from urllib.parse import quote
@@ -24,6 +25,13 @@ def _is_safe_lang_value(lang: str) -> bool:
     if not lang or len(lang) > 35:
         return False
     return all(_is_valid_char(ch) for ch in lang)
+
+
+# Host allowed inside a CSP header: name, IPv4 or [IPv6], with an optional port.
+_RE_CSP_HOST = re.compile(r"([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?")
+
+# Same list as asokWS() in asok_alive.js.
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "192.168.")
 
 
 class SecurityMixin:
@@ -85,9 +93,7 @@ class SecurityMixin:
 
     @staticmethod
     def _client_ip_from_request(request: Any) -> str:
-        return getattr(request, "client_ip", None) or request.environ.get(
-            "REMOTE_ADDR", "Unknown"
-        )
+        return getattr(request, "ip", None) or "Unknown"
 
     def _update_session_metadata(self, request: Any) -> None:
         import time
@@ -230,29 +236,39 @@ class SecurityMixin:
             )
             return
 
-        server_name = request.environ.get("SERVER_NAME", "")
-        request_host = request.host.split(":")[0]
+        # request.host is checked against ALLOWED_HOSTS. SERVER_NAME can't be used:
+        # behind a proxy it is only the address the server listens on.
+        match = _RE_CSP_HOST.fullmatch(request.host)
+        if not match:
+            return
+        secure = getattr(request, "scheme", "http") == "https"
+        sources = self._websocket_sources(
+            match.group(1), request.host, ws_port, secure
+        )
+        directives["connect-src"].extend(dict.fromkeys(sources))
 
-        if request_host in (server_name, "localhost", "127.0.0.1") or not server_name:
-            host = request_host
-            directives["connect-src"].extend(
-                [
-                    f"ws://{host}:{ws_port}",
-                    f"wss://{host}",
-                    f"ws://{request.host}",
-                    f"wss://{request.host}",
-                ]
-            )
-        else:
-            logger.warning(
-                f"Host header mismatch: request.host={request.host}, SERVER_NAME={server_name}"
-            )
-            directives["connect-src"].extend(
-                [
-                    f"ws://{server_name}:{ws_port}",
-                    f"wss://{server_name}",
-                ]
-            )
+    @staticmethod
+    def _websocket_sources(
+        hostname: str, host: str, ws_port: int, secure: bool
+    ) -> list[str]:
+        sources = [f"wss://{hostname}", f"wss://{host}"]
+        if not secure:
+            sources += [f"ws://{hostname}:{ws_port}", f"ws://{host}"]
+        elif hostname.startswith(_LOCAL_HOSTS):
+            # Only there does the client connect to the WebSocket port directly.
+            sources.append(f"wss://{hostname}:{ws_port}")
+        return sources
+
+    def _add_frame_ancestors(self, directives: dict[str, list[str]]) -> None:
+        """Follow X-Frame-Options: browsers ignore it when the CSP says otherwise."""
+        sec = self.config.get("SECURITY_HEADERS", True)
+        value = sec.get("X-Frame-Options") if isinstance(sec, dict) else None
+        if str(value).strip().upper() != "SAMEORIGIN":
+            return
+        user_csp = self.config.get("CSP", {})
+        # A value chosen in CSP wins; merging 'self' into it would weaken it.
+        if not (isinstance(user_csp, dict) and "frame-ancestors" in user_csp):
+            directives["frame-ancestors"] = ["'self'"]
 
     def _add_script_src(
         self, nonce: Optional[str], directives: dict[str, list[str]]
@@ -321,6 +337,7 @@ class SecurityMixin:
         directives = self._init_csp_directives()
         ws_port = self.config.get("WS_PORT", 8001)
         self._add_connect_src(request, ws_port, directives)
+        self._add_frame_ancestors(directives)
         self._add_script_src(nonce, directives)
         self._add_style_src(nonce, directives)
         self._extend_user_csp(directives)
@@ -449,6 +466,12 @@ class SecurityMixin:
             or "asok_session" in cookies
         )
 
+    def _add_vary_language(self, headers: list[tuple[str, str]]) -> None:
+        """One address serves several languages: tell caches what picks it."""
+        if self._get_active_locales():
+            self._add_vary_header(headers, "Cookie")
+            self._add_vary_header(headers, "Accept-Language")
+
     def _maybe_add_vary_cookie(
         self,
         request: Optional[Any],
@@ -460,6 +483,7 @@ class SecurityMixin:
         """
         if request is None:
             return
+        self._add_vary_language(headers)
         if self._has_active_session(request) or self._has_auth_context(
             request, environ
         ):

@@ -26,6 +26,9 @@
 /* Light Theme (Ultra-Clean) */
 :root[data-theme="light"],
 :root {
+  /* !important: the framework's theme script sets color-scheme inline from the
+     OS setting, but the admin has its own theme toggle (data-theme). */
+  color-scheme: light !important;
   --app-bg: #F9FAFB;
   /* Slightly cool off-white for the body */
   --sidebar-bg: #FFFFFF;
@@ -70,6 +73,7 @@
 
 /* Dark Theme (Deep & Sleek) */
 :root[data-theme="dark"] {
+  color-scheme: dark !important;
   --app-bg: #030712;
   --sidebar-bg: #030712;
   --surface: #111827;
@@ -2002,20 +2006,28 @@ input[type="radio"] {
 /* ── Modals (System-wide) ────────────────── */
 .modal-overlay {
   position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  inset: 0;
+  /* Reset the browser's <dialog> box: it is the full-screen overlay here */
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  overscroll-behavior: contain;
   background: rgba(0, 0, 0, 0.4);
   backdrop-filter: blur(8px);
   z-index: 2000;
-  display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.modal-overlay[open] {
+  display: flex;
 }
 
 .modal-overlay.is-visible {
@@ -3399,4 +3411,54 @@ span.flatpickr-weekday {
   font-size: 0.88rem;
   color: var(--fg-2);
   cursor: pointer;
+}
+
+/* Reduced motion: keep the fades, drop the movement. */
+@media (prefers-reduced-motion: reduce) {
+  @keyframes pageIn {
+    from {
+      opacity: 0;
+    }
+
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes slideUp {
+    from {
+      opacity: 0;
+    }
+
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes ddIn {
+    from {
+      opacity: 0;
+    }
+
+    to {
+      opacity: 1;
+    }
+  }
+
+  .admin-brand:hover,
+  .admin-brand:hover img,
+  .btn-primary:hover,
+  .stat-card:hover,
+  .m2m-tile:hover,
+  .stop-impersonate-btn:hover,
+  .media-card:hover,
+  .session-stat-card:hover,
+  .modal-content,
+  .modal-overlay.is-visible .modal-content {
+    transform: none;
+  }
+
+  .bulk-bar {
+    transform: translate(-50%, 0);
+  }
 }

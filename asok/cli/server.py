@@ -7,9 +7,11 @@ import socket
 import sys
 import time
 import traceback
+import types
 from typing import Any
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
+from ..utils.env import strip_quotes
 from .style import Style
 
 
@@ -158,9 +160,9 @@ def _has_py_changed(since_mtime: float) -> bool:
     return False
 
 
-def _find_free_port(start: int = 8000, end: int = 8100) -> int | None:
+def _find_free_port(start: int = 8000, attempts: int = 100) -> int | None:
     """Find a free port starting from `start`. Returns the first available port."""
-    for port in range(start, end):
+    for port in range(start, min(start + attempts, 65536)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
@@ -262,13 +264,34 @@ def _load_wsgi_and_setup_logging(wsgi_path: str) -> Any:
         sys.exit(1)
 
 
-def _should_purge_module(name: str) -> bool:
-    return name in ("wsgi", "asok") or name.startswith("asok.")
+def _is_from_asok(value: Any) -> bool:
+    if isinstance(value, types.ModuleType):
+        origin = value.__name__
+    elif isinstance(value, (type, types.FunctionType)):
+        origin = value.__module__
+    else:
+        return False
+    return isinstance(origin, str) and origin.partition(".")[0] == "asok"
+
+
+def _packages_to_purge() -> set[str]:
+    """Asok, the project's entry point, and every package that imported Asok.
+
+    An extension left in memory would keep the classes of the purged Asok. Its
+    ``SafeString`` would no longer be recognised, and its HTML would be escaped.
+    """
+    users = {
+        name.partition(".")[0]
+        for name, module in list(sys.modules.items())
+        if any(map(_is_from_asok, list(getattr(module, "__dict__", {}).values())))
+    }
+    return (users | {"asok", "wsgi"}) - {"__main__"}
 
 
 def _purge_cached_modules() -> None:
+    packages = _packages_to_purge()
     for mod in list(sys.modules):
-        if _should_purge_module(mod):
+        if mod.partition(".")[0] in packages:
             sys.modules.pop(mod, None)
 
 
@@ -414,7 +437,7 @@ def _load_env_file(env_path: str) -> None:
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
-                os.environ[k.strip()] = v.strip()
+                os.environ[k.strip()] = strip_quotes(v.strip())
 
 
 def _prepare_preview_env() -> None:

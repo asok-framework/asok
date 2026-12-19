@@ -12,11 +12,22 @@ import logging
 import os
 import shutil
 import time
-from datetime import datetime
+from datetime import date, datetime
+from datetime import time as datetime_time
 from typing import Any, Dict, List, Optional, Type
 
-from asok.orm.engines import get_engine
-from asok.orm.model import MODELS_REGISTRY, Model
+from asok.orm.engines import (
+    MySQLEngine,
+    PostgresEngine,
+    SQLiteEngine,
+    get_engine,
+)
+from asok.orm.model import (
+    MODELS_REGISTRY,
+    Model,
+    _create_pivot_table,
+    _pivot_names,
+)
 from asok.orm.utils import _pluralize
 from asok.scheduler import ScheduledTask
 
@@ -30,12 +41,121 @@ def _get_model_tablename(model: Any) -> str:
     return _pluralize(model.__name__)
 
 
-def _get_model_field_names(model: Any) -> list[str]:
-    fields = []
-    if "id" not in model._fields:
-        fields.append("id")
-    fields.extend(list(model._fields.keys()))
-    return fields
+class _TableCopy:
+    """One physical table to back up or restore, with the models that use it."""
+
+    def __init__(self, name: str, pivot: Optional[tuple] = None):
+        self.name = name
+        self.models: list[Any] = []
+        self.pivot = pivot  # (relation, own key, target key)
+        self.fields: dict[str, Any] = {}
+
+    def add_model(self, model: Any) -> None:
+        self.models.append(model)
+        for name, field in model._fields.items():
+            self.fields.setdefault(name, field)
+
+    @property
+    def is_pivot(self) -> bool:
+        return self.pivot is not None
+
+    @property
+    def key(self) -> list[str]:
+        return list(self.pivot[1:]) if self.pivot else ["id"]
+
+    @property
+    def columns(self) -> list[str]:
+        return self.key + [name for name in self.fields if name != "id"]
+
+    def columns_of(self, row: dict) -> list[str]:
+        """Columns present in ``row``; one added later keeps its default value."""
+        return [c for c in self.columns if c in row]
+
+    def column_types(self, engine: Any) -> dict[str, str]:
+        """Types of the columns other than the automatic ``id``."""
+        if self.pivot:
+            return dict.fromkeys(self.key, "INTEGER")
+        return {
+            name: engine.get_column_type(field)
+            for name, field in self.fields.items()
+            if name != "id"
+        }
+
+    def create_in(self, engine: Any) -> None:
+        if self.pivot:
+            _create_pivot_table(self.models[0], engine, self.pivot[0])
+            return
+        for model in self.models:
+            model._execute_create_table(engine)
+            model._migrate_missing_columns(engine)
+
+
+def _insert_sql(engine: Any, table: _TableCopy, fields: list[str]) -> str:
+    columns = ", ".join(engine.quote_identifier(f) for f in fields)
+    marks = ", ".join(["?"] * len(fields))
+    return f"INSERT INTO {engine.quote_identifier(table.name)} ({columns}) VALUES ({marks})"
+
+
+def _assignments(engine: Any, fields: list[str], new_value: str) -> str:
+    quoted = [engine.quote_identifier(f) for f in fields]
+    return ", ".join(f"{q} = {new_value.format(q)}" for q in quoted)
+
+
+def _upsert_sql(engine: Any, table: _TableCopy, fields: list[str]) -> str:
+    """Insert a row, or overwrite the one that has the same key."""
+    insert = _insert_sql(engine, table, fields)
+    if isinstance(engine, MySQLEngine):
+        updates = _assignments(engine, fields, "VALUES({})")
+        return f"{insert} ON DUPLICATE KEY UPDATE {updates}"
+    if isinstance(engine, PostgresEngine):
+        key = ", ".join(map(engine.quote_identifier, table.key))
+        updates = _assignments(engine, fields, "EXCLUDED.{}")
+        return f"{insert} ON CONFLICT ({key}) DO UPDATE SET {updates}"
+    return insert.replace("INSERT", "INSERT OR REPLACE", 1)
+
+
+def _sync_id_sequence(engine: Any, table: _TableCopy) -> None:
+    """PostgreSQL: restored ids don't advance the sequence that assigns new ones."""
+    if table.is_pivot or not isinstance(engine, PostgresEngine):
+        return
+    name = engine.quote_identifier(table.name)
+    engine.execute(
+        f"SELECT setval(pg_get_serial_sequence(?, 'id'), MAX(id)) FROM {name}", [name]
+    )
+
+
+def _convert_value(source: Any, target: Any, field: Any, value: Any) -> Any:
+    """Translate a value read from ``source`` into what ``target`` stores."""
+    if field is not None and value is not None:
+        value = source.deserialize_value(field, value)
+        value = target.prepare_value(field, value)
+    return _plain_value(value) if isinstance(target, SQLiteEngine) else value
+
+
+_PLAIN_CONVERTERS: tuple = (
+    ((str, int, float, bytes, type(None)), lambda v: v),
+    ((date, datetime_time), lambda v: v.isoformat()),
+    ((dict, list), json.dumps),
+    (memoryview, bytes),
+    (object, str),
+)
+
+
+def _plain_value(value: Any) -> Any:
+    """SQLite only stores text, numbers and bytes."""
+    convert = next(f for types, f in _PLAIN_CONVERTERS if isinstance(value, types))
+    return convert(value)
+
+
+def _pivot_copies(model: Any) -> list[_TableCopy]:
+    copies = []
+    for rel in getattr(model, "_relations", {}).values():
+        if rel.type == "BelongsToMany":
+            name, own_key, target_key = _pivot_names(model, rel)
+            copy = _TableCopy(name, pivot=(rel, own_key, target_key))
+            copy.models.append(model)
+            copies.append(copy)
+    return copies
 
 
 def _resolve_app_backup_url(app: Any) -> Optional[str]:
@@ -155,92 +275,141 @@ class BackupManager:
         cls._collect_subclass_models(models, seen)
         return models
 
-    @classmethod
-    def _create_backup_schema(
-        cls, backup_engine: Any, table_name: str, model: Any
-    ) -> bool:
-        try:
-            model._execute_create_table(backup_engine)
-            model._migrate_missing_columns(backup_engine)
-            return True
-        except Exception:
-            return False
+    @staticmethod
+    def _tables_to_copy(models: list) -> list[_TableCopy]:
+        """Group models by physical table, then list the many-to-many pivots.
+
+        Two models may share a table: copying them one by one would let the
+        second overwrite the first one's columns. Pivots come last so that
+        restoring a parent row cannot cascade over links already restored.
+        """
+        tables: dict[tuple, _TableCopy] = {}
+        for model in models:
+            key = (_get_model_tablename(model), model.get_engine(op="write"))
+            tables.setdefault(key, _TableCopy(key[0])).add_model(model)
+        for model in models:
+            for pivot in _pivot_copies(model):
+                key = (pivot.name, model.get_engine(op="write"))
+                tables.setdefault(key, pivot)
+        return list(tables.values())
 
     @classmethod
-    def _insert_batch(
-        cls, backup_engine: Any, table_name: str, fields: list[str], rows: list[dict]
+    def _create_backup_schema(cls, backup_engine: Any, table: _TableCopy) -> None:
+        """Create the copy without constraints.
+
+        A backup must accept the data as it is, even when the table lags behind
+        its model. Constraints come back from the models when restoring.
+        """
+        tbl_q = backup_engine.quote_identifier(table.name)
+        types = table.column_types(backup_engine)
+        head = [] if table.is_pivot else [backup_engine.primary_key_def]
+        columns = head + [
+            f"{backup_engine.quote_identifier(c)} {t}" for c, t in types.items()
+        ]
+        backup_engine.execute(
+            f"CREATE TABLE IF NOT EXISTS {tbl_q} ({', '.join(columns)})"
+        )
+        existing = backup_engine.get_table_columns(table.name)
+        for column, col_type in types.items():
+            if column not in existing:
+                col_q = backup_engine.quote_identifier(column)
+                backup_engine.execute(
+                    f"ALTER TABLE {tbl_q} ADD COLUMN {col_q} {col_type}"
+                )
+
+    @classmethod
+    def _write_rows(
+        cls, source: Any, engine: Any, table: _TableCopy, rows: list[dict], sql: str
     ) -> None:
-        try:
-            tbl_q = backup_engine.quote_identifier(table_name)
-            quoted_fields = [backup_engine.quote_identifier(f) for f in fields]
-            placeholders = ", ".join(["?"] * len(fields))
-            insert_sql = (
-                f"INSERT OR REPLACE INTO {tbl_q} ("
-                + ", ".join(quoted_fields)
-                + f") VALUES ({placeholders});"
-            )
+        fields = table.columns_of(rows[0])
+        with engine.transaction():
+            for r in rows:
+                values = [
+                    _convert_value(source, engine, table.fields.get(f), r.get(f))
+                    for f in fields
+                ]
+                engine.execute(sql, values)
 
-            with backup_engine.transaction():
-                for r in rows:
-                    values = [r.get(f) for f in fields]
-                    backup_engine.execute(insert_sql, values)
-        except Exception as e:
-            logger.warning(
-                "Error inserting batch into backup table %s: %s", table_name, e
+    @staticmethod
+    def _table_is_missing(engine: Any, table_name: str) -> bool:
+        """True when the table doesn't exist; any other read error is raised."""
+        try:
+            engine.execute(
+                f"SELECT * FROM {engine.quote_identifier(table_name)} LIMIT 1;"
             )
+            return False
+        except Exception:
+            if engine.get_table_columns(table_name):
+                raise
+            return True
 
     @classmethod
     def _read_primary_batch(
-        cls, primary_engine: Any, tbl_q: str, batch_size: int, offset: int
+        cls, primary_engine: Any, table: _TableCopy, batch_size: int, offset: int
     ) -> list[dict]:
-        try:
-            return (
-                primary_engine.execute(
-                    f"SELECT * FROM {tbl_q} LIMIT {batch_size} OFFSET {offset};"
-                )
-                or []
+        # Ordered: without it, pages may overlap and rows be silently missed.
+        tbl_q = primary_engine.quote_identifier(table.name)
+        order = ", ".join(primary_engine.quote_identifier(c) for c in table.key)
+        return (
+            primary_engine.execute(
+                f"SELECT * FROM {tbl_q} ORDER BY {order} "
+                f"LIMIT {batch_size} OFFSET {offset};"
             )
-        except Exception:
-            return []
+            or []
+        )
 
     @classmethod
-    def _backup_one_model(cls, backup_engine: Any, model: Any) -> int:
-        try:
-            table_name = _get_model_tablename(model)
-            primary_engine = model.get_engine(op="read")
-            tbl_q = primary_engine.quote_identifier(table_name)
-            primary_engine.execute(f"SELECT * FROM {tbl_q} LIMIT 1 OFFSET 0;")
-        except Exception:
+    def _backup_one_table(cls, backup_engine: Any, table: _TableCopy) -> int:
+        primary_engine = table.models[0].get_engine(op="read")
+        if cls._table_is_missing(primary_engine, table.name):
             return 0
 
-        if not cls._create_backup_schema(backup_engine, table_name, model):
-            return 0
+        cls._create_backup_schema(backup_engine, table)
+        if table.is_pivot:
+            # No primary key in the copy: start clean when a target is reused.
+            tbl_q = backup_engine.quote_identifier(table.name)
+            backup_engine.execute(f"DELETE FROM {tbl_q}")
 
-        offset, batch_size, model_rows = 0, 500, 0
-        field_names = _get_model_field_names(model)
-
+        offset, batch_size = 0, 500
         while True:
-            rows = cls._read_primary_batch(primary_engine, tbl_q, batch_size, offset)
+            rows = cls._read_primary_batch(primary_engine, table, batch_size, offset)
             if not rows:
-                break
+                return offset
             offset += len(rows)
-            model_rows += len(rows)
-            cls._insert_batch(backup_engine, table_name, field_names, rows)
+            sql = cls._backup_sql(backup_engine, table, rows[0])
+            cls._write_rows(primary_engine, backup_engine, table, rows, sql)
 
-        return model_rows
+    @staticmethod
+    def _backup_sql(backup_engine: Any, table: _TableCopy, row: dict) -> str:
+        # The copy of a pivot has no primary key, and was emptied beforehand.
+        build = _insert_sql if table.is_pivot else _upsert_sql
+        return build(backup_engine, table, table.columns_of(row))
 
     @classmethod
     def _backup_all_models(cls, backup_engine: Any, models: list) -> tuple[dict, int]:
-        table_stats, total_rows = {}, 0
-        for m in models:
-            t_name = _get_model_tablename(m)
+        return cls._copy_tables("Backup", cls._backup_one_table, backup_engine, models)
+
+    @classmethod
+    def _copy_tables(
+        cls, operation: str, copy: Any, backup_engine: Any, models: list
+    ) -> tuple[dict, int]:
+        table_stats, failed = {}, []
+        for table in cls._tables_to_copy(models):
             try:
-                c = cls._backup_one_model(backup_engine, m)
-                table_stats[t_name] = c
-                total_rows += c
-            except Exception as model_err:
-                logger.warning("Skipping model %s: %s", t_name, model_err)
-        return table_stats, total_rows
+                table_stats[table.name] = copy(backup_engine, table)
+            except Exception as e:
+                logger.error("%s of table %s failed: %s", operation, table.name, e)
+                failed.append(table.name)
+        cls._raise_if_incomplete(operation, failed)
+        return table_stats, sum(table_stats.values())
+
+    @staticmethod
+    def _raise_if_incomplete(operation: str, failed: list[str]) -> None:
+        """An incomplete backup or restore must never be reported as a success."""
+        if failed:
+            raise RuntimeError(
+                f"{operation} incomplete, failed tables: {', '.join(failed)}"
+            )
 
     @classmethod
     def _get_snapshots_dir(cls, base_url: str) -> str:
@@ -413,7 +582,7 @@ class BackupManager:
                 "snapshot_id": snap_id,
                 "target_url": snap_url,
                 "duration_seconds": duration,
-                "total_tables": len(models),
+                "total_tables": len(table_stats),
                 "total_rows": total_rows,
                 "tables": table_stats,
             }
@@ -429,63 +598,32 @@ class BackupManager:
             }
         finally:
             backup_engine.close_connections()
+            # Old snapshots are only dropped once a new complete one exists.
             if result.get("success"):
                 cls._sync_latest_backup(target_file, snap_file_path, base_url, result)
-            cls.cleanup_old_snapshots(app, base_url)
+                cls.cleanup_old_snapshots(app, base_url)
+            else:
+                cls._delete_snapshot_files({"file_path": snap_file_path})
 
     @classmethod
     def _fetch_backup_rows(cls, backup_engine: Any, table_name: str) -> list[dict]:
-        try:
-            tbl_q = backup_engine.quote_identifier(table_name)
-            return backup_engine.execute(f"SELECT * FROM {tbl_q};") or []
-        except Exception:
+        if cls._table_is_missing(backup_engine, table_name):
             return []
+        tbl_q = backup_engine.quote_identifier(table_name)
+        return backup_engine.execute(f"SELECT * FROM {tbl_q};") or []
 
     @classmethod
-    def _execute_restore_transaction(
-        cls,
-        primary_engine: Any,
-        table_name: str,
-        field_names: list[str],
-        backup_rows: list[dict],
-    ) -> int:
-        tbl_q = primary_engine.quote_identifier(table_name)
-        quoted_fields = [primary_engine.quote_identifier(f) for f in field_names]
-        placeholders = ", ".join(["?"] * len(field_names))
-        insert_sql = (
-            f"INSERT OR REPLACE INTO {tbl_q} ("
-            + ", ".join(quoted_fields)
-            + f") VALUES ({placeholders});"
-        )
-
-        try:
-            with primary_engine.transaction():
-                for r in backup_rows:
-                    values = [r.get(f) for f in field_names]
-                    primary_engine.execute(insert_sql, values)
-            return len(backup_rows)
-        except Exception as e:
-            logger.warning("Error restoring table %s: %s", table_name, e)
+    def _restore_one_table(cls, backup_engine: Any, table: _TableCopy) -> int:
+        rows = cls._fetch_backup_rows(backup_engine, table.name)
+        if not rows:
             return 0
 
-    @classmethod
-    def _restore_one_model(cls, backup_engine: Any, model: Any) -> int:
-        table_name = _get_model_tablename(model)
-        backup_rows = cls._fetch_backup_rows(backup_engine, table_name)
-        if not backup_rows:
-            return 0
-
-        primary_engine = model.get_engine(op="write")
-        try:
-            model._execute_create_table(primary_engine)
-            model._migrate_missing_columns(primary_engine)
-        except Exception:
-            pass
-
-        field_names = _get_model_field_names(model)
-        return cls._execute_restore_transaction(
-            primary_engine, table_name, field_names, backup_rows
-        )
+        primary_engine = table.models[0].get_engine(op="write")
+        table.create_in(primary_engine)
+        sql = _upsert_sql(primary_engine, table, table.columns_of(rows[0]))
+        cls._write_rows(backup_engine, primary_engine, table, rows, sql)
+        _sync_id_sequence(primary_engine, table)
+        return len(rows)
 
     @classmethod
     def _validate_restore_file(cls, url: str) -> Optional[dict]:
@@ -500,14 +638,10 @@ class BackupManager:
 
     @classmethod
     def _restore_all_models(cls, backup_engine: Any, models: list) -> tuple[dict, int]:
-        table_stats, total_rows = {}, 0
-        for m in models:
-            t_name = _get_model_tablename(m)
-            c = cls._restore_one_model(backup_engine, m)
-            if c > 0:
-                table_stats[t_name] = c
-                total_rows += c
-        return table_stats, total_rows
+        table_stats, total_rows = cls._copy_tables(
+            "Restore", cls._restore_one_table, backup_engine, models
+        )
+        return {name: n for name, n in table_stats.items() if n}, total_rows
 
     @classmethod
     def _find_snapshot_url_by_id(
@@ -536,10 +670,12 @@ class BackupManager:
         cls, app: Any, url: str, snapshot_id: Optional[str]
     ) -> str:
         if snapshot_id:
-            found = cls._find_snapshot_url_by_id(
-                cls._get_snapshots_dir(url), snapshot_id
+            snaps_dir = cls._get_snapshots_dir(url)
+            # A missing snapshot must fail: falling back to the latest backup
+            # would overwrite the database with data nobody asked for.
+            return cls._find_snapshot_url_by_id(snaps_dir, snapshot_id) or (
+                f"sqlite:///{os.path.join(snaps_dir, snapshot_id)}"
             )
-            return found or url
         return cls._get_latest_snapshot_url(app, url)
 
     @classmethod

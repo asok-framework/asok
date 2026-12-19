@@ -160,9 +160,16 @@
           </a>
         {% endif %}
         {% if can_add and user_can_add %}
-          <a href="{{ admin_prefix }}/{{ slug }}/{{ item.id }}/clone" class="btn btn-default" data-spa>
-            {{ icon('copy', 14) }} <span style="margin-left:4px">{{ t('Clone') }}</span>
-          </a>
+          <form method="post"
+                action="{{ admin_prefix }}/{{ slug }}/{{ item.id }}/clone"
+                style="display:inline"
+                data-block="#page-body"
+                data-push-url>
+            {{ request.csrf_input() }}
+            <button type="submit" class="btn btn-default">
+              {{ icon('copy', 14) }} <span style="margin-left:4px">{{ t('Clone') }}</span>
+            </button>
+          </form>
         {% endif %}
         <a href="{{ admin_prefix }}/{{ slug }}"
            class="btn btn-default" data-spa>

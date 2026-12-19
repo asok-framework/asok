@@ -88,6 +88,11 @@ def clean_multidb_config(tmp_path, monkeypatch):
 
     close_all_db_connections()
 
+    # The router keeps replicas and shards in module globals: restore the
+    # environment, then rebuild them, or later tests read from these replicas.
+    monkeypatch.undo()
+    init_databases()
+
 
 def test_databases_init():
     assert DATABASES["default"] is not None

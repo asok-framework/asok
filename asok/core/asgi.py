@@ -14,6 +14,10 @@ from .wsgi import _FinalRedirectException, _FinalResponseException
 logger = logging.getLogger("asok.asgi")
 
 
+class _BodyTooLarge(Exception):
+    """The request body exceeds MAX_CONTENT_LENGTH."""
+
+
 class ASGIMixin:
     """Mixin class for Asok that handles the ASGI protocol, lifespan events,
     request translation, and response delivery.
@@ -42,17 +46,42 @@ class ASGIMixin:
                 await send({"type": "lifespan.shutdown.complete"})
                 break
 
-    async def _read_asgi_body(self, receive: Callable) -> Optional[bytes]:
-        body_chunks = []
+    def _declares_oversized_body(self, scope: dict[str, Any], limit: int) -> bool:
+        declared = dict(scope.get("headers", [])).get(b"content-length", b"")
+        return declared.isdigit() and int(declared) > limit
+
+    @staticmethod
+    def _check_body_size(size: int, limit: Optional[int]) -> None:
+        if limit is not None and size > limit:
+            raise _BodyTooLarge
+
+    async def _read_asgi_body(
+        self, receive: Callable, limit: Optional[int] = None
+    ) -> Optional[bytes]:
+        """Read the request body. Returns None if the client disconnects.
+
+        SECURITY: raises _BodyTooLarge as soon as `limit` is exceeded, so a client
+        cannot make the worker buffer an unbounded body.
+        """
+        body = bytearray()
         while True:
             message = await receive()
-            if message["type"] == "http.request":
-                body_chunks.append(message.get("body", b""))
-                if not message.get("more_body", False):
-                    break
-            elif message["type"] == "http.disconnect":
+            if message["type"] == "http.disconnect":
                 return None
-        return b"".join(body_chunks)
+            if message["type"] != "http.request":
+                continue
+            body += message.get("body", b"")
+            self._check_body_size(len(body), limit)
+            if not message.get("more_body", False):
+                return bytes(body)
+
+    async def _receive_limited_body(
+        self, scope: dict[str, Any], receive: Callable
+    ) -> Optional[bytes]:
+        limit = self.config.get("MAX_CONTENT_LENGTH", 10 * 1024 * 1024)
+        if self._declares_oversized_body(scope, limit):
+            raise _BodyTooLarge
+        return await self._read_asgi_body(receive, limit)
 
     def _build_environ_from_asgi(
         self, scope: dict[str, Any], body: bytes
@@ -418,10 +447,17 @@ class ASGIMixin:
             await send({"type": "websocket.close"})
             return
 
-        if scope["type"] != "http":
-            return
+        if scope["type"] == "http":
+            await self._handle_asgi_http(scope, receive, send)
 
-        body = await self._read_asgi_body(receive)
+    async def _handle_asgi_http(
+        self, scope: dict[str, Any], receive: Callable, send: Callable
+    ) -> None:
+        try:
+            body = await self._receive_limited_body(scope, receive)
+        except _BodyTooLarge:
+            await self._send_error_response(413, b"Request body too large", send)
+            return
         if body is None:
             return
 

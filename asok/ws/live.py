@@ -46,7 +46,7 @@ def _format_live_error_message(err: Exception, is_debug: bool) -> str:
         return "Action not permitted or method not found"
     if isinstance(err, (KeyError, ValueError)):
         return "Invalid component request or component not found"
-    return str(err)
+    return "Internal server error"
 
 
 def _notify_live_error(conn: Any, cid: Optional[str], err: Exception) -> None:
@@ -300,6 +300,8 @@ def _validate_join_state(state_signed) -> bool:
 
 def _handle_call_or_sync(server, conn, data, cid) -> None:
     op = data["op"]
+    if not _sync_session(server, conn):
+        raise PermissionError("Session is no longer valid")
     if not _has_live_component(conn, cid):
         raise KeyError(
             f"Live component '{cid}' not found on this connection. Did the component join?"
@@ -451,6 +453,46 @@ def _is_valid_member_name(name, label: str) -> bool:
         logger.warning("Invalid %s format in call/sync", label)
         return False
     return True
+
+
+def _session_was_closed(session, stored) -> bool:
+    """True if a signed-in session was logged out or revoked since the handshake."""
+    uid = session.get("user_id")
+    if not uid:
+        return False
+    if not stored or stored.get("_logged_out") or stored.get("_revoked"):
+        return True
+    return stored.get("user_id") != uid
+
+
+def _sync_session(server, conn) -> bool:
+    """Refresh the connection's session from the store before using it.
+
+    SECURITY: the connection holds a copy taken at the handshake. Saving that copy
+    after a logout would bring the signed-in session back to life, and would undo
+    whatever HTTP requests changed meanwhile. Returns False, and signs the
+    connection out, when the session was closed.
+    """
+    session = conn.session
+    if not getattr(session, "sid", None):
+        return True
+    store = getattr(server.app, "_session_store", None)
+    if store is None:
+        return True
+    stored = store.load(session.sid)
+    if _session_was_closed(session, stored):
+        conn.user = None
+        conn.session = None
+        return False
+    if stored:
+        _replace_session_data(session, dict(stored))
+    return True
+
+
+def _replace_session_data(session, data) -> None:
+    session.clear()
+    session.update(data)
+    session.modified = False
 
 
 def _persist_session(server, conn) -> None:

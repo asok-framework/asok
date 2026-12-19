@@ -301,18 +301,18 @@
   <div id="top-loader"></div>
 
   {# ── Shared Modal Container ─────────────────────────── #}
-  <div id="asok-modal" class="modal-overlay">
+  <dialog id="asok-modal" class="modal-overlay" aria-labelledby="modal-title" aria-describedby="modal-body">
     <div class="modal-content">
       <div class="modal-header">
         <h2 class="modal-title" id="modal-title"><span class="sr-only">Notice</span></h2>
       </div>
       <div class="modal-body" id="modal-body"></div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-default" id="modal-cancel">{{ t('Cancel') }}</button>
+        <button type="button" class="btn btn-default" id="modal-cancel" autofocus>{{ t('Cancel') }}</button>
         <button type="button" class="btn btn-primary" id="modal-confirm">{{ t('Confirm') }}</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <script src="{{ static('admin.js') }}" defer></script>
   {% block scripts %}{% endblock %}

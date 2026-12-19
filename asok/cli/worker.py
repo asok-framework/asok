@@ -162,7 +162,9 @@ def _send_to_dlq(client: Any, job: dict[str, Any], error_msg: str) -> None:
     job["failed_at"] = time.time()
     job["error"] = error_msg
 
-    client.lpush("asok:dlq", json.dumps(job))
+    from asok.background import _seal_job
+
+    client.lpush("asok:dlq", _seal_job(job))
 
     if job_id:
         _update_job_status(client, job_id, "failed", error=error_msg)

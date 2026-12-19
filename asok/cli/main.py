@@ -5,6 +5,7 @@ import os
 import sys
 
 from .. import __version__
+from ..utils.env import strip_quotes
 from .build import run_build
 from .database import (
     run_createsuperuser,
@@ -251,7 +252,7 @@ def _parse_dotenv_line(raw_line: str):
     parts = line.split("=", 1)
     if len(parts) != 2:
         return None
-    return parts[0].strip(), parts[1].strip()
+    return parts[0].strip(), strip_quotes(parts[1].strip())
 
 
 def _is_skip_dotenv_line(line: str) -> bool:

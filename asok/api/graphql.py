@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
 from typing import Any, Optional
 
+from ..exceptions import AbortException, ValidationError
+from ..orm.exceptions import ModelError
 from ..orm.utils import MODELS_REGISTRY
 from ..request import Request
 
 logger = logging.getLogger("asok.graphql")
+
+# Errors whose message is written for the API consumer.
+_CLIENT_ERRORS = (
+    ValueError,
+    PermissionError,
+    AbortException,
+    ModelError,
+    ValidationError,
+)
 
 
 # ── Tokenizer ───────────────────────────────────────────
@@ -653,14 +665,20 @@ def _is_field_protected(obj_cls: type, name: str) -> bool:
     return False
 
 
+def _read_public_attribute(obj: Any, name: str) -> Any:
+    # SECURITY: underscore names (__dict__, _original...) would dump every column,
+    # password hash included, past the per-field protection. Methods are not data.
+    if name.startswith("_") or _is_field_protected(obj.__class__, name):
+        return None
+    val = getattr(obj, name, None)
+    return None if inspect.isroutine(val) else val
+
+
 def _resolve_single_field(app: Any, obj: Any, f: GraphQLField) -> Any:
     if f.name == "__typename":
         return obj.__class__.__name__
 
-    if _is_field_protected(obj.__class__, f.name):
-        return None
-
-    val = getattr(obj, f.name, None)
+    val = _read_public_attribute(obj, f.name)
     relation = _get_relation(obj.__class__, f.name)
     if relation:
         return _resolve_relation_field(app, val, relation, f)
@@ -687,12 +705,11 @@ def _is_plural_query(field_name: str, model_name: str, plural_name: str) -> bool
     return field_name == (model_name.lower() + "s")
 
 
-def _is_query_arg_valid(k: str, fields: Any) -> bool:
-    if k == "limit":
+def _is_query_arg_valid(k: str, model_cls: Any) -> bool:
+    if k in ("limit", "offset") or k not in model_cls._fields:
         return False
-    if k == "offset":
-        return False
-    return k in fields
+    # SECURITY: filtering on a hidden field would be an oracle for its value.
+    return not _is_field_protected(model_cls, k)
 
 
 def _apply_pagination(query: Any, limit: Any, offset: Any) -> Any:
@@ -717,7 +734,7 @@ def _resolve_plural_query(app: Any, model_cls: Any, field: GraphQLField) -> Any:
     query = _apply_pagination(query, raw_limit, field.arguments.get("offset"))
 
     for k, v in field.arguments.items():
-        if _is_query_arg_valid(k, model_cls._fields):
+        if _is_query_arg_valid(k, model_cls):
             query = query.where(k, v)
 
     results = query.get()
@@ -892,6 +909,13 @@ def _parse_and_validate_query(
     return fields
 
 
+def _public_error_message(app: Any, err: Exception) -> str:
+    """Message safe to return: internal failures (SQL, paths) stay in the logs."""
+    if app.config.get("DEBUG") or isinstance(err, _CLIENT_ERRORS):
+        return str(err)
+    return "Internal server error"
+
+
 def _execute_fields(
     app: Any, fields: list[GraphQLField], is_mutation: bool
 ) -> tuple[dict, list]:
@@ -903,7 +927,7 @@ def _execute_fields(
             data[field.alias or field.name] = val
         except Exception as e:
             logger.error("GraphQL Field Error: %s", e, exc_info=True)
-            errors.append({"message": str(e)})
+            errors.append({"message": _public_error_message(app, e)})
     return data, errors
 
 
@@ -918,7 +942,7 @@ def execute_graphql(
     try:
         fields = _parse_and_validate_query(app, tokens, variables)
     except Exception as e:
-        return {"errors": [{"message": str(e)}]}
+        return {"errors": [{"message": _public_error_message(app, e)}]}
 
     is_mutation = tokens[0] == "mutation"
     data, errors = _execute_fields(app, fields, is_mutation)
@@ -1048,8 +1072,9 @@ def _is_mutation_denied(app: Any, tokens: list[str]) -> bool:
 def _is_query_denied(app: Any, tokens: list[str]) -> bool:
     if tokens and tokens[0] != "mutation":
         auth_hook = app.config.get("GRAPHQL_AUTHORIZE")
-        # Default False: public GraphQL APIs must opt-in with
-        # GRAPHQL_ALLOW_UNAUTHENTICATED_QUERIES=True in config.
+        # NOTE: Asok's default config sets GRAPHQL_ALLOW_UNAUTHENTICATED_QUERIES=True,
+        # so queries are public once GRAPHQL_ENABLED is on. Configure
+        # GRAPHQL_AUTHORIZE, or set the flag to False, to restrict them.
         allow_unauth = app.config.get("GRAPHQL_ALLOW_UNAUTHENTICATED_QUERIES", False)
         return not auth_hook and not allow_unauth
     return False
@@ -1083,7 +1108,21 @@ def _parse_graphql_post_payload(body: bytes) -> Optional[tuple[str, dict]]:
     return query_str, var_dict
 
 
+def _is_json_request(request: Request) -> bool:
+    ctype = request.environ.get("CONTENT_TYPE") or ""
+    return "json" in ctype.split(";", 1)[0].lower()
+
+
 def _handle_graphql_post(app: Any, request: Request) -> bytes:
+    # SECURITY: /graphql has no CSRF token. Requiring a JSON content type forces a
+    # CORS preflight, so another site cannot post with the visitor's cookies.
+    if not _is_json_request(request):
+        request.status = "415 Unsupported Media Type"
+        request.content_type = "application/json"
+        return json.dumps(
+            {"errors": [{"message": "Content-Type must be application/json"}]}
+        ).encode("utf-8")
+
     payload = _parse_graphql_post_payload(request.body)
     if payload is None:
         request.status = "400 Bad Request"
@@ -1177,7 +1216,9 @@ def _handle_subscribe(conn: Any, data: dict) -> None:
             {
                 "type": "error",
                 "id": sub_id,
-                "payload": [{"message": str(e)}],
+                "payload": [
+                    {"message": _public_error_message(conn.server.app, e)}
+                ],
             }
         )
 

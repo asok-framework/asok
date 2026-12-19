@@ -334,6 +334,45 @@ class SQLiteSchemaEditor(BaseSchemaEditor):
             return self._build_column_sql(c_name, new_field)
         return self._build_existing_sqlite_col_sql(c_name, c_type, c_notnull, c_dflt)
 
+    def _sqlite_rows(self, sql: str, keys: tuple) -> list[tuple]:
+        rows = self.connection.execute(sql) or []
+        return [
+            tuple(r[k] for k in keys) if isinstance(r, dict) else tuple(r) for r in rows
+        ]
+
+    def _unique_constraint_sql(self, index_name: str, col_name: str) -> Optional[str]:
+        q_index = self.engine.quote_identifier(index_name)
+        info = self._sqlite_rows(
+            f"PRAGMA index_info({q_index})", ("seqno", "cid", "name")
+        )
+        cols = [row[2] for row in info]
+        # The altered column's own UNIQUE comes from its new definition.
+        if cols == [col_name]:
+            return None
+        return f"UNIQUE ({', '.join(self.engine.quote_identifier(c) for c in cols)})"
+
+    def _sqlite_table_extras(
+        self, table_name: str, col_name: str
+    ) -> tuple[list[str], list[str]]:
+        """What `PRAGMA table_info` doesn't report and a rebuild would lose.
+
+        Returns the UNIQUE constraints to put in the new table, and the CREATE
+        statements of the indexes and triggers to run once it is in place.
+        """
+        q_table = self.engine.quote_identifier(table_name)
+        indexes = self._sqlite_rows(
+            f"PRAGMA index_list({q_table})", ("seq", "name", "unique", "origin")
+        )
+        constraints = [row[1] for row in indexes if row[3] == "u"]
+        uniques = [self._unique_constraint_sql(n, col_name) for n in constraints]
+        literal = table_name.replace("'", "''")
+        created = self._sqlite_rows(
+            "SELECT sql FROM sqlite_master WHERE type IN ('index', 'trigger') "
+            f"AND tbl_name = '{literal}' AND sql IS NOT NULL",
+            ("sql",),
+        )
+        return list(filter(None, uniques)), [row[0] for row in created]
+
     def _rebuild_sqlite_table(
         self,
         q_table: str,
@@ -348,9 +387,10 @@ class SQLiteSchemaEditor(BaseSchemaEditor):
         pk_def = getattr(
             self.engine, "primary_key_def", "id INTEGER PRIMARY KEY AUTOINCREMENT"
         )
+        uniques, extras = self._sqlite_table_extras(table_name, col_name)
         column_sqls = [
             self._build_sqlite_col_sql(c, col_name, new_field, pk_def) for c in columns
-        ]
+        ] + uniques
         create_temp_sql = f"CREATE TABLE {q_temp} ({', '.join(column_sqls)})"
         cols_joined = ", ".join(self.engine.quote_identifier(c) for c in col_names)
         insert_sql = (
@@ -360,6 +400,8 @@ class SQLiteSchemaEditor(BaseSchemaEditor):
         self.execute(insert_sql)
         self.execute(f"DROP TABLE {q_table}")
         self.execute(f"ALTER TABLE {q_temp} RENAME TO {q_table}")
+        for statement in extras:
+            self.execute(statement)
 
     def alter_column(
         self,

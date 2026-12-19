@@ -11,6 +11,7 @@ import functools
 import hashlib
 import json
 import os
+import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -294,7 +295,8 @@ class Cache:
         # other system users from reading cached data — same pattern as SessionStore.
         # Write to a temp file then os.replace() so a crash mid-write can never
         # leave a truncated JSON file behind.
-        tmp_path = f"{path}.tmp"
+        # The name is unique: two workers may write the same key at once.
+        tmp_path = f"{path}.{secrets.token_hex(8)}.tmp"
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -321,6 +323,10 @@ class Cache:
         return 0, None
 
     def _file_incr(self, key: str, amount: int = 1, ttl: Optional[int] = None) -> int:
+        with self._lock:
+            return self._file_incr_locked(key, amount, ttl)
+
+    def _file_incr_locked(self, key: str, amount: int, ttl: Optional[int]) -> int:
         # NOTE: Not cross-process atomic (read-then-write without file lock).
         # Under high concurrency across multiple processes, some increments may be lost.
         # Redis backend is recommended for strict multi-process rate limiting.
@@ -353,6 +359,16 @@ _backend = os.environ.get("ASOK_CACHE_BACKEND", "memory").lower()
 default_cache = Cache(backend=_backend)
 
 
+def _page_key(path: str, qs: str) -> str:
+    from .orm.tenant import get_tenant_key
+
+    url = f"{path}?{qs}" if qs else path
+    if len(url) > 2000:
+        url = "sha256:" + hashlib.sha256(url.encode("utf-8", "replace")).hexdigest()
+    tenant = get_tenant_key()
+    return f"tenant:{tenant}:{url}" if tenant else url
+
+
 def cache_page(
     ttl: int = 60, key_prefix: str = "page_", cache_instance: Optional[Cache] = None
 ):
@@ -366,7 +382,8 @@ def cache_page(
     first user's page would be served to every other visitor of the same URL.
     Reserve it for public, identical-for-everyone pages.
 
-    SECURITY: Cache key length limits prevent DoS.
+    SECURITY: long URLs are hashed to bound the key size without collisions,
+    and each tenant has its own entries.
     """
 
     def decorator(func):
@@ -380,14 +397,7 @@ def cache_page(
             path = getattr(request, "path", "")
             qs = getattr(request, "raw_query_string", "")
 
-            # SECURITY: Limit path and query string length to prevent DoS (max 2000 chars each)
-            if len(path) > 2000:
-                path = path[:2000]
-            if len(qs) > 2000:
-                qs = qs[:2000]
-
-            full_path = f"{path}?{qs}" if qs else path
-            cache_key = f"{key_prefix}{full_path}"
+            cache_key = f"{key_prefix}{_page_key(path, qs)}"
             meta_key = f"_meta_{cache_key}"
 
             cached = cache.get(cache_key)

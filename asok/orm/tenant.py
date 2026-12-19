@@ -27,6 +27,11 @@ def get_current_tenant() -> Optional[str]:
 current_tenant = get_current_tenant
 
 
+def get_tenant_key() -> Optional[str]:
+    """Return the active tenant in the normalized form used to compare tenants."""
+    return _clean_tenant_id(get_current_tenant())
+
+
 def set_current_tenant(tenant: Optional[str]) -> None:
     """Set the currently active tenant identifier for the current context."""
     _current_tenant_var.set(tenant)

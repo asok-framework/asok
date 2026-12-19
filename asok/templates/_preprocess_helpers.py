@@ -258,33 +258,67 @@ def extract_child_blocks(text: str, re_open, re_close) -> dict[str, str]:
 # ── Macro factory (used by both file + inline macro paths) ──────────
 
 
-def make_macro(
-    body: str,
-    param_names: list[str],
-    param_defaults: dict[str, str],
-    varargs: Optional[str],
-    varkw: Optional[str],
-    sibling_lookup: Optional[dict[str, Any]] = None,
-    parent_ctx: Optional[dict[str, Any]] = None,
-):
-    """Build the macro callable.
+class Macro:
+    """A template macro: its parsed source plus the context it renders with.
 
-    ``sibling_lookup`` is updated in place so sibling macros defined in the
-    same file resolve at call time (post-parse) rather than at definition time.
+    SECURITY: the context belongs to one request. Preprocessed templates are
+    kept in memory, so they only store unbound macros (``context=None``) and
+    ``bind_macros`` attaches the current context at each render. Otherwise every
+    visitor would get the first one's user, language and CSRF token.
     """
 
-    def macro_fn(*args: Any, **kwargs: Any) -> SafeString:
-        local_ctx = dict(parent_ctx or {})
-        if sibling_lookup:
-            local_ctx.update(sibling_lookup)
-        bind_macro_args(
-            args, kwargs, param_names, param_defaults, varargs, varkw, local_ctx
-        )
+    def __init__(
+        self,
+        body: str,
+        params: tuple,
+        siblings: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ):
+        self.body = body
+        self.params = params
+        self.siblings = siblings
+        self.context = context
+
+    def __call__(self, *args: Any, **kwargs: Any) -> SafeString:
+        local_ctx = dict(self.context or {})
+        if self.siblings:
+            local_ctx.update(self.siblings)
+        bind_macro_args(args, kwargs, *self.params, local_ctx)
         from .engine import render_template_string
 
-        return SafeString(render_template_string(body, local_ctx))
+        return SafeString(render_template_string(self.body, local_ctx))
 
-    return macro_fn
+
+class MacroNamespace:
+    """The macros of a file imported with ``{% import "file" as name %}``."""
+
+    def __init__(self, macros: dict[str, Any]):
+        self.__dict__.update(macros)
+
+
+def bind_macros(
+    values: dict[str, Any], context: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    """Return copies of the macros in ``values`` that render with ``context``."""
+    bound_files: dict[int, dict[str, Any]] = {}
+
+    def bind(value: Any) -> Any:
+        if isinstance(value, MacroNamespace):
+            return MacroNamespace({k: bind(v) for k, v in vars(value).items()})
+        if not isinstance(value, Macro):
+            return value
+        return Macro(value.body, value.params, bind_file(value.siblings), context)
+
+    def bind_file(siblings: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if siblings is None:
+            return None
+        if id(siblings) not in bound_files:
+            # Registered before filling it: macros of a file refer to each other.
+            bound = bound_files[id(siblings)] = {}
+            bound.update({name: bind(macro) for name, macro in siblings.items()})
+        return bound_files[id(siblings)]
+
+    return {name: bind(value) for name, value in values.items()}
 
 
 # ── No-comment-zone detection ───────────────────────────────────────

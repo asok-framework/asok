@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
+from http import HTTPStatus
 from http.cookies import SimpleCookie
 from typing import TYPE_CHECKING, Any, Iterable, Optional, Union
 from urllib.parse import parse_qsl, unquote
@@ -159,6 +160,13 @@ class Request(
         self._init_locale(environ)
         self._init_flash()
         self._init_body(environ)
+
+    @staticmethod
+    def _standard_status(code: int) -> str:
+        try:
+            return f"{code} {HTTPStatus(code).phrase}"
+        except ValueError:
+            return f"{code} Unknown"
 
     def _init_state(self) -> None:
         self.body: bytes = b""
@@ -678,7 +686,7 @@ class Request(
         """
         if code is None:
             return self.code
-        self.status = self._STATUS_MAP.get(code, f"{code} Unknown")
+        self.status = self._STATUS_MAP.get(code) or self._standard_status(code)
         return self
 
     @property
@@ -757,8 +765,15 @@ class Request(
         return self._resolve_forwarded_ip(forwarded, remote_addr)
 
     def _resolve_forwarded_ip(self, forwarded: str, remote_addr: str) -> str:
-        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
-        return hops[0] if hops else remote_addr
+        hops = list(filter(None, map(str.strip, forwarded.split(","))))
+        if not hops:
+            return remote_addr
+        # SECURITY: proxies append the peer they saw, so only the right-hand side
+        # is reliable: the client can send any left-hand value. With an explicit
+        # proxy list, return the last hop that is not one of ours. "*" trusts the
+        # whole chain, which is only safe behind a proxy that overwrites the header.
+        untrusted = (h for h in reversed(hops) if not self._is_proxy_trusted(h))
+        return next(untrusted, hops[0])
 
     def _is_proxy_trusted(self, remote_addr: str) -> bool:
         app_ref = self.environ.get("asok.app")

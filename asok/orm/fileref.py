@@ -70,7 +70,22 @@ class FileRef(str):
         s = super().__str__()
         if not s:
             return s
-        if os.environ.get("IMAGE_OPTIMIZATION") == "true":
-            if any(s.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png")):
-                return s + ".webp"
+        if os.environ.get("IMAGE_OPTIMIZATION") == "true" and self._has_webp(s):
+            return s + ".webp"
         return s
+
+    @staticmethod
+    def _has_webp(url: str) -> bool:
+        """True when the optimized copy (``photo.png.webp``) was really created.
+
+        It is missing when cwebp is not installed on the server, when the image was
+        uploaded before optimization was enabled, or when files are stored on S3.
+        """
+        from ..core.storage import LocalStorage, get_storage
+        from ..utils.image import is_image
+
+        storage = get_storage()
+        if not is_image(url) or not isinstance(storage, LocalStorage):
+            return False
+        path = url.removeprefix("/uploads/") + ".webp"
+        return os.path.isfile(os.path.join(storage.base_dir, path))

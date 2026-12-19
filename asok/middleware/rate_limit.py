@@ -63,6 +63,10 @@ def rate_limit_middleware(request: Any, next_handler: Callable) -> Any:
     count = default_cache.incr(key, ttl=60)
     if count > rate_limit:
         request.status_code(429)
+        retry_after = 60 - int(time.time() % 60)
+        request.environ.setdefault("asok.extra_headers", []).append(
+            ("Retry-After", str(retry_after))
+        )
         return request.text(
             f"Too many requests. Limit: {rate_limit} requests per minute. "
             "Please try again later.",

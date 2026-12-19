@@ -8,6 +8,7 @@ from ...background import (
     delete_dlq_job,
     get_dlq_jobs,
     get_queue_counts,
+    get_queue_status,
     purge_dlq,
     retry_all_dlq_jobs,
     retry_dlq_job,
@@ -39,15 +40,20 @@ class JobsViewsMixin:
     """Admin view mixin for background job queues and Dead Letter Queue management."""
 
     def _jobs_dashboard(self, request: Any) -> Any:
-        self._require_admin_only(request)
-        counts = get_queue_counts()
-        raw_jobs = get_dlq_jobs(offset=0, limit=100)
+        status = get_queue_status()
+        if status == "unavailable":
+            # Each further call would wait for its own timeout.
+            counts, raw_jobs = {"dlq": 0}, []
+        else:
+            counts = get_queue_counts()
+            raw_jobs = get_dlq_jobs(offset=0, limit=100)
         jobs = [_sanitize_job_item(j) for j in raw_jobs]
 
         return self._render(
             request,
             "jobs.html",
             counts=counts,
+            queue_status=status,
             jobs=jobs,
             active="jobs",
             breadcrumbs=[
@@ -57,7 +63,6 @@ class JobsViewsMixin:
         )
 
     def _jobs_retry_one(self, request: Any, job_id: str) -> Any:
-        self._require_admin_only(request)
         request.verify_csrf()
         success = retry_dlq_job(job_id)
         if success:
@@ -69,7 +74,6 @@ class JobsViewsMixin:
         raise RedirectException(self.prefix + "/jobs")
 
     def _jobs_retry_all(self, request: Any) -> Any:
-        self._require_admin_only(request)
         request.verify_csrf()
         count = retry_all_dlq_jobs()
         request.flash(
@@ -79,14 +83,12 @@ class JobsViewsMixin:
         raise RedirectException(self.prefix + "/jobs")
 
     def _jobs_delete_one(self, request: Any, job_id: str) -> Any:
-        self._require_admin_only(request)
         request.verify_csrf()
         delete_dlq_job(job_id)
         request.flash("info", self.t(request, "Job removed from Dead Letter Queue."))
         raise RedirectException(self.prefix + "/jobs")
 
     def _jobs_purge_dlq(self, request: Any) -> Any:
-        self._require_admin_only(request)
         request.verify_csrf()
         count = purge_dlq()
         request.flash(
@@ -107,11 +109,23 @@ class JobsViewsMixin:
             return self._jobs_delete_one(request, path[len("/jobs/delete/") :])
         return None
 
+    @staticmethod
+    def _is_jobs_route(path: str, method: str) -> bool:
+        if path == "/jobs":
+            return True
+        return method == "POST" and (
+            path in ("/jobs/retry-all", "/jobs/purge")
+            or path.startswith(("/jobs/retry/", "/jobs/delete/"))
+        )
+
     def _handle_jobs_routes(self, request: Any, path: str, method: str) -> Any:
+        if not self._is_jobs_route(path, method):
+            return None
+        # SECURITY: the single admin gate for every jobs view. It RETURNS the 403
+        # page, so its result must be used.
+        forbidden = self._require_admin_only(request)
+        if forbidden is not None:
+            return forbidden
         if path == "/jobs":
             return self._jobs_dashboard(request)
-        if method == "POST":
-            res = self._dispatch_jobs_post_routes(request, path)
-            if res is not None:
-                return res
-        return None
+        return self._dispatch_jobs_post_routes(request, path)

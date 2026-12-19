@@ -5,12 +5,13 @@ import re
 from typing import Any, Optional
 
 from ._preprocess_helpers import (
+    Macro,
+    MacroNamespace,
     escape_template_literal,
     extract_child_blocks,
     extract_child_orphans,
     find_block_close,
     is_inside_no_comment_tag,
-    make_macro,
     parse_macro_params,
     read_template_file,
     safe_resolve,
@@ -134,15 +135,8 @@ def _extract_macros(
             match.group(3),
             match.group(2).strip(),
         )
-        param_names, param_defaults, varargs, varkw = parse_macro_params(raw_params)
-        all_macros[macro_name] = make_macro(
-            body,
-            param_names,
-            param_defaults,
-            varargs,
-            varkw,
-            sibling_lookup=all_macros,
-            parent_ctx=parent_ctx,
+        all_macros[macro_name] = Macro(
+            body, parse_macro_params(raw_params), all_macros, parent_ctx
         )
     return {n: all_macros[n] for n in names if n in all_macros}
 
@@ -399,7 +393,7 @@ def _process_namespace_imports(
             continue
         all_macro_names = _get_all_macro_names(full_path)
         imported = _extract_macros(full_path, all_macro_names, parent_ctx=context)
-        context[namespace_name] = type("Namespace", (), imported)()
+        context[namespace_name] = MacroNamespace(imported)
 
 
 def _register_inline_macros(template_string: str, context: dict[str, Any]) -> str:
@@ -409,15 +403,8 @@ def _register_inline_macros(template_string: str, context: dict[str, Any]) -> st
             match.group(3),
             match.group(2).strip(),
         )
-        param_names, param_defaults, varargs, varkw = parse_macro_params(raw_params)
-        context[macro_name] = make_macro(
-            body,
-            param_names,
-            param_defaults,
-            varargs,
-            varkw,
-            sibling_lookup=None,
-            parent_ctx=context,
+        context[macro_name] = Macro(
+            body, parse_macro_params(raw_params), context=context
         )
     return _RE_MACRO.sub("", template_string)
 

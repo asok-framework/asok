@@ -291,6 +291,12 @@ def _shard_context(instance):
     return database_router_context(shard=getattr(instance, "_shard", None))
 
 
+def _pivot_soft_delete_clause(engine, target_model) -> str:
+    """Hide trashed targets, as the eager-loading path already does."""
+    field = target_model._soft_delete_field
+    return f" AND t.{engine.quote_identifier(field)} IS NULL" if field else ""
+
+
 def _execute_pivot_query(instance, rel, target_model):
     # SECURITY: _pivot_info validates identifiers before quoting them below.
     pivot, pfk, pofk = instance._pivot_info(rel)
@@ -303,7 +309,7 @@ def _execute_pivot_query(instance, rel, target_model):
         sql = (
             f"SELECT t.* FROM {q_target} t "
             f"JOIN {q_pivot} p ON p.{q_pofk} = t.id "
-            f"WHERE p.{q_pfk} = ?"
+            f"WHERE p.{q_pfk} = ?{_pivot_soft_delete_clause(engine, target_model)}"
         )
         rows = engine.execute(sql, (instance.id,))
         # _trust=True: these are trusted DB rows. Without it, the mass-assignment

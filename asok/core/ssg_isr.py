@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Optional
 
 from ..background import background
+from ..orm.tenant import get_current_tenant, tenant_context
 from ..request import Request
 
 logger = logging.getLogger("asok.ssg_isr")
@@ -55,8 +56,6 @@ class SSGISRMixin:
         clean_path = path.strip("/")
         if not clean_path:
             clean_path = "index"
-        from asok.orm.tenant import get_current_tenant
-
         tenant = get_current_tenant()
         if tenant:
             clean_path = f"_tenant_{tenant}/{clean_path}"
@@ -137,9 +136,86 @@ class SSGISRMixin:
                 companion = base + py_ext
                 if os.path.isfile(companion):
                     return self._check_py_module_static(companion)
-            # No companion .py → pure static template, always SSG-eligible.
-            return True, None
+            # No companion .py → pure static template, SSG-eligible unless a user
+            # middleware must see the request first.
+            return not self._has_user_middleware(), None
         return False, None
+
+    def _has_user_middleware(self) -> bool:
+        """True when the app has middleware of its own (login check, tenant...).
+
+        SECURITY: such an app serves its cached pages from inside the middleware
+        chain, so that a middleware can still refuse or change them. Plain
+        templates, which never asked for SSG, are then rendered on each request.
+        """
+        from ..middleware import rate_limit_middleware
+
+        handlers = getattr(self, "middleware_handlers", [])
+        return any(mw is not rate_limit_middleware for mw in handlers)
+
+    def _ssg_page_in_chain(self, request: Request, page_file: str) -> Optional[str]:
+        """Cached HTML of an SSG/ISR page, once the middlewares let it through."""
+        if not self._is_served_in_chain(request):
+            return None
+        is_static, revalidate = self._evaluate_page_file_type(page_file)
+        if not is_static:
+            return None
+        lang = self._lang_for_request(request)
+        cache_file = self._get_ssg_cache_file(request.path, lang)
+        html, state = self._read_ssg_cache(request, cache_file, revalidate, lang), "HIT"
+        if html is None:
+            state = "MISS"
+            html = self._try_generate_ssg(
+                request, page_file, cache_file, revalidate, request.params, lang
+            )
+        if html is not None:
+            # A middleware may answer differently to the next visitor: shared
+            # caches must not keep this page, and browsers must ask again.
+            request.environ.setdefault("asok.extra_headers", []).extend(
+                [("X-Asok-SSG-Cache", state), ("Cache-Control", "private, no-cache")]
+            )
+        return html
+
+    def _is_served_in_chain(self, request: Request) -> bool:
+        if getattr(request, "_generating_ssg", False) or self.config.get("DEBUG"):
+            return False
+        if request.method != "GET" or request.environ.get("HTTP_X_BLOCK"):
+            return False
+        return self._has_user_middleware()
+
+    def _read_ssg_cache(
+        self,
+        request: Request,
+        cache_file: str,
+        revalidate: Optional[int],
+        lang: Optional[str],
+    ) -> Optional[str]:
+        if not self._is_cache_ready(request, cache_file, revalidate, lang):
+            return None
+        try:
+            with open(cache_file, "r", encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _is_cache_ready(
+        self,
+        request: Request,
+        cache_file: str,
+        revalidate: Optional[int],
+        lang: Optional[str],
+    ) -> bool:
+        """True when the page is cached; a stale one is refreshed in the background."""
+        try:
+            age = time.time() - os.path.getmtime(cache_file)
+        except OSError:
+            return False
+        if self._is_cache_stale(age, revalidate):
+            logger.info(
+                f"SSG/ISR Cache stale for path {request.path} (age: {int(age)}s). Regenerating..."
+            )
+            self._trigger_background_revalidation(request.path, cache_file, lang)
+        return True
 
     def _check_request_is_static(
         self, request: Request
@@ -163,7 +239,11 @@ class SSGISRMixin:
         parts = [p for p in path.split("/") if p]
         page_file, _ = self._resolve_route(parts)
         if page_file:
-            background(self._regenerate_ssg_page, path, page_file, cache_file, lang)
+            # The worker thread does not inherit the tenant of this request.
+            tenant = get_current_tenant()
+            background(
+                self._regenerate_ssg_page, path, page_file, cache_file, lang, tenant
+            )
 
     def _append_ssg_cache_and_cookie_headers(
         self, headers: list[tuple[str, str]], request: Request, revalidate: Optional[int]
@@ -172,8 +252,9 @@ class SSGISRMixin:
         max_age = revalidate if revalidate is not None else 86400
         cache_scope = "private" if cookie_headers else "public"
         headers.append(("Cache-Control", f"{cache_scope}, max-age={max_age}"))
-        if self._get_active_locales() or cookie_headers:
+        if cookie_headers:
             headers.append(("Vary", "Cookie"))
+        self._add_vary_language(headers)
         headers += cookie_headers
         headers += self._security_headers(
             request=request, nonce=getattr(request, "nonce", None)
@@ -216,21 +297,8 @@ class SSGISRMixin:
         start_response: Callable,
         lang: Optional[str] = None,
     ) -> Optional[list[bytes]]:
-        if not os.path.exists(cache_file):
+        if not self._is_cache_ready(request, cache_file, revalidate, lang):
             return None
-
-        try:
-            mtime = os.path.getmtime(cache_file)
-            age = time.time() - mtime
-        except OSError:
-            return None
-
-        if self._is_cache_stale(age, revalidate):
-            logger.info(
-                f"SSG/ISR Cache stale for path {request.path} (age: {int(age)}s). Regenerating..."
-            )
-            self._trigger_background_revalidation(request.path, cache_file, lang)
-
         return self._send_cached_file(request, cache_file, revalidate, start_response)
 
     def _build_and_send_generated_response(
@@ -262,17 +330,31 @@ class SSGISRMixin:
         start_response: Callable,
         lang: Optional[str] = None,
     ) -> Optional[list[bytes]]:
+        raw_html = self._try_generate_ssg(
+            request, page_file, cache_file, revalidate, route_params, lang
+        )
+        if not raw_html:
+            return None
+        return self._build_and_send_generated_response(
+            request, raw_html, revalidate, start_response
+        )
+
+    def _try_generate_ssg(
+        self,
+        request: Request,
+        page_file: str,
+        cache_file: str,
+        revalidate: Optional[int],
+        route_params: dict[str, Any],
+        lang: Optional[str],
+    ) -> Optional[str]:
+        """Render and cache the page, or None to let the normal dispatch run."""
         if revalidate is None and len(route_params) > 0:
             return None
-
         try:
-            raw_html = self._generate_ssg_page_sync(
+            return self._generate_ssg_page_sync(
                 request.path, page_file, cache_file, lang=lang
             )
-            if raw_html:
-                return self._build_and_send_generated_response(
-                    request, raw_html, revalidate, start_response
-                )
         except Exception as e:
             logger.error(
                 f"Failed to generate SSG page on-demand for {request.path}: {e}"
@@ -286,13 +368,14 @@ class SSGISRMixin:
         is_ssg_or_isr, revalidate, page_file, route_params = (
             self._check_request_is_static(request)
         )
-        if not is_ssg_or_isr or not page_file:
+        if not is_ssg_or_isr or not page_file or self._has_user_middleware():
             return None
 
         # Assign page metadata (page_id, scoped assets) to the current request so that
         # dynamically injected scoped assets/IDs are correct when serving from SSG cache.
         request.params.update(route_params)
         request._current_page_file = page_file
+        request._route_page_file = page_file
         self._assign_page_metadata(request, page_file)
 
         # Use a locale-aware cache key so each language has its own cached file.
@@ -325,8 +408,6 @@ class SSGISRMixin:
 
     def _should_cache_rendered_html(self, status: str, page_file: str) -> bool:
         if status.startswith("2"):
-            return True
-        if os.environ.get("ASOK_BUILD") == "true":
             return True
         return self._is_custom_error_page(page_file)
 
@@ -411,6 +492,7 @@ class SSGISRMixin:
             "HTTP_COOKIE": cookie_header,
         }
         request = Request(environ)
+        request._generating_ssg = True
         from ..context import request_context
 
         with request_context(request):
@@ -422,11 +504,17 @@ class SSGISRMixin:
             return self._render_and_cache_html(request, environ, cache_file)
 
     def _regenerate_ssg_page(
-        self, path: str, page_file: str, cache_file: str, lang: Optional[str] = None
+        self,
+        path: str,
+        page_file: str,
+        cache_file: str,
+        lang: Optional[str] = None,
+        tenant: Optional[str] = None,
     ) -> None:
         """Simulate a request and regenerate the static HTML page in the background."""
         try:
-            self._generate_ssg_page_sync(path, page_file, cache_file, lang=lang)
+            with tenant_context(tenant):
+                self._generate_ssg_page_sync(path, page_file, cache_file, lang=lang)
         except Exception as e:
             logger.error(
                 f"Failed to regenerate SSG/ISR cache for path {path}: {e}",

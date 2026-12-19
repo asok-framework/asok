@@ -81,12 +81,19 @@ def _pivot_target_table(rel: Any) -> str:
     return table or _pluralize(rel.target_model_name.lower())
 
 
-def _create_pivot_table(cls, engine: Any, rel: Any) -> None:
+def _pivot_names(cls, rel: Any) -> tuple[str, str, str]:
+    """Return (pivot table, own foreign key, target foreign key)."""
     a = cls.__name__.lower()
     b = rel.target_model_name.lower()
-    pivot_table = rel.pivot_table or "_".join(sorted([a, b]))
-    pivot_fk = rel.pivot_fk or f"{a}_id"
-    pivot_other_fk = rel.pivot_other_fk or f"{b}_id"
+    return (
+        rel.pivot_table or "_".join(sorted([a, b])),
+        rel.pivot_fk or f"{a}_id",
+        rel.pivot_other_fk or f"{b}_id",
+    )
+
+
+def _create_pivot_table(cls, engine: Any, rel: Any) -> None:
+    pivot_table, pivot_fk, pivot_other_fk = _pivot_names(cls, rel)
     # SECURITY: validate identifiers before quoting and embedding in SQL.
     validate_sql_identifier(pivot_table, "pivot table name")
     validate_sql_identifier(pivot_fk, "pivot foreign key")
@@ -721,10 +728,32 @@ class Model(metaclass=ModelMeta):
 
     @classmethod
     def create(cls: type[T], _trust: bool = False, **kwargs: Any) -> T:
-        """Create a new model instance, save it to the database, and return it."""
+        """Create a new model instance, save it to the database, and return it.
+
+        SECURITY: an untrusted `id` is dropped. save() turns a set id into an
+        UPDATE, so ``create(**form)`` would overwrite the row of that id.
+        """
+        if not _trust:
+            kwargs.pop("id", None)
         obj = cls(_trust=_trust, **kwargs)
         obj.save()
         return obj
+
+    @classmethod
+    def _recreate(cls: type[T], id: Any, **values: Any) -> T:
+        """Insert a deleted row again under its former id, if it is still free.
+
+        SECURITY: `protected` fields are accepted; never pass it user input.
+        """
+        values.pop("id", None)
+        obj = cls(_trust=True, **values)
+        if id and not cls.query().without_global_scopes().where("id", id).exists():
+            obj._restored_id = id
+        obj.save()
+        return obj
+
+    # Set by _recreate() for the duration of one INSERT.
+    _restored_id: Any = None
 
     # ── Model event hooks (override in subclasses) ───────────
     def before_save(self):
@@ -809,7 +838,7 @@ class Model(metaclass=ModelMeta):
         from .router import database_router_context
 
         with database_router_context(shard=getattr(self, "_shard", None)):
-            fresh = self.__class__.find(id=self.id)
+            fresh = self.__class__._find_unscoped(id=self.id)
         if fresh:
             self.__dict__.update(fresh.__dict__)
         return self
@@ -846,6 +875,9 @@ class Model(metaclass=ModelMeta):
         self._fire_post_save_hooks(is_new)
 
     def _populate_lastrowid(self, engine: Any) -> None:
+        if self._restored_id is not None:
+            self.id, self._restored_id = self._restored_id, None
+            return
         if not engine.lastrowid_query:
             return
         res_id = engine.execute(engine.lastrowid_query)
@@ -978,7 +1010,18 @@ class Model(metaclass=ModelMeta):
         insert_sql, update_sql = cached
         if self.id:
             return update_sql, values + [self.id]
+        if self._restored_id is not None:
+            return self._insert_sql_with_id(engine, insert_sql), [
+                self._restored_id,
+                *values,
+            ]
         return insert_sql, values
+
+    @staticmethod
+    def _insert_sql_with_id(engine: Any, insert_sql: str) -> str:
+        columns, _, placeholders = insert_sql.partition(" VALUES (")
+        columns = columns.replace(" (", f" ({engine.quote_identifier('id')}, ", 1)
+        return f"{columns} VALUES (?, {placeholders}"
 
     def _generate_persist_sql(self, engine: Any) -> tuple[str, str]:
         fields = self._fields_list
@@ -1056,6 +1099,18 @@ class Model(metaclass=ModelMeta):
         return None
 
     @classmethod
+    def _custom_scoped(cls, filters: dict) -> Any:
+        """A filtered query when the model declares its own global scopes, else None.
+
+        SECURITY: the shortcuts (find, all, count, exists, search) build their
+        SQL directly and only know about soft deletion. They must not return rows
+        that ``query()`` hides.
+        """
+        if all(name == "soft_delete" for name in cls._global_scopes):
+            return None
+        return cls.query().filter_by(**filters)
+
+    @classmethod
     def all(
         cls: type[T],
         order_by: Optional[str] = None,
@@ -1064,10 +1119,21 @@ class Model(metaclass=ModelMeta):
     ) -> ModelList[T]:
         """Fetch all records matching simple field criteria."""
         cls._validate_columns(kwargs)
+        scoped = cls._custom_scoped(kwargs)
+        if scoped is not None:
+            return cls._all_scoped(scoped, order_by, limit)
         sql, args = cls._build_select_all_sql(kwargs, order_by, limit)
         engine = cls.get_engine(op="read")
         rows = engine.execute(sql, args)
         return cls._instantiate_rows(rows, sql, args)
+
+    @staticmethod
+    def _all_scoped(query: Any, order_by: Optional[str], limit: Optional[int]) -> Any:
+        if order_by:
+            query.order_by(order_by)
+        if limit:
+            query.limit(limit)
+        return query.get()
 
     @classmethod
     def _validate_columns(cls, kwargs: dict) -> None:
@@ -1122,6 +1188,11 @@ class Model(metaclass=ModelMeta):
     def count(cls, **kwargs):
         """Return the total number of records matching the given criteria."""
         cls._validate_columns(kwargs)
+        scoped = cls._custom_scoped(kwargs)
+        return cls._count_unscoped(kwargs) if scoped is None else scoped.count()
+
+    @classmethod
+    def _count_unscoped(cls, kwargs: dict) -> int:
         engine = cls.get_engine(op="read")
         args = cls._prepare_kwarg_values(engine, kwargs)
         wheres = [f"{k} = ?" for k in kwargs]
@@ -1150,6 +1221,9 @@ class Model(metaclass=ModelMeta):
     def exists(cls, **kwargs):
         """Return True if at least one record exists matching the given criteria."""
         cls._validate_columns(kwargs)
+        scoped = cls._custom_scoped(kwargs)
+        if scoped is not None:
+            return scoped.exists()
         engine = cls.get_engine(op="read")
         args = cls._prepare_kwarg_values(engine, kwargs)
         wheres = [f"{k} = ?" for k in kwargs]
@@ -1169,13 +1243,25 @@ class Model(metaclass=ModelMeta):
             return ModelList()
         engine = cls.get_engine(op="read")
         term = cls._maybe_prefix_search_term(engine, term)
+        scoped = cls._custom_scoped({})
         sql, all_args = cls._build_search_sql(engine, term, limit, offset)
         try:
+            if scoped is not None:
+                return cls._search_scoped(scoped, engine, term, limit, offset)
             rows = engine.execute(sql, all_args)
         except Exception as e:
             logger.error("FTS search failed for %s: %s", cls._table, e)
             return ModelList()
         return cls._instantiate_rows(rows, sql, all_args)
+
+    @classmethod
+    def _search_scoped(
+        cls, query: Any, engine: Any, term: str, limit: int, offset: int
+    ) -> Any:
+        where, args = engine.search_sql(cls._table, cls._search_fields, term)
+        query._wheres.append(f"({where})")
+        query._args.extend(args)
+        return query.limit(limit).offset(offset).get()
 
     @classmethod
     def _maybe_prefix_search_term(cls, engine: Any, term: str) -> str:
@@ -1282,6 +1368,17 @@ class Model(metaclass=ModelMeta):
     @classmethod
     def find(cls: type[T], **kwargs: Any) -> Optional[T]:
         """Find the first record matching simple field criteria."""
+        cls._validate_columns(kwargs)
+        scoped = cls._custom_scoped(kwargs)
+        return cls._find_unscoped(**kwargs) if scoped is None else scoped.first()
+
+    @classmethod
+    def _find_unscoped(cls: type[T], **kwargs: Any) -> Optional[T]:
+        """``find`` without the model's own scopes (soft deletion still applies).
+
+        For the framework only: reloading an instance and the ``unique`` rule must
+        see the row whatever the scopes say.
+        """
         cls._validate_columns(kwargs)
         engine = cls.get_engine(op="read")
         args = cls._prepare_kwarg_values(engine, kwargs)
