@@ -225,11 +225,41 @@ class AuthMixin:
         return AuthProxy
 
     def _resolve_user_id_from_bearer(self: Any) -> Optional[Any]:
-        """Extract user ID from a Bearer Authorization header."""
+        """Extract user ID from a Bearer token.
+
+        Normally read from the ``Authorization: Bearer <token>`` header. In
+        DEBUG mode only, the token may also be passed as an ``access_token``
+        query parameter (GET) or JSON body field (POST/PUT/PATCH). This lets
+        the interactive API docs ("Try it out") exercise Bearer-protected
+        routes, since the docs UI cannot set an ``Authorization`` header.
+        Never honored in production.
+        """
         auth_header = self.environ.get("HTTP_AUTHORIZATION")
         if auth_header and auth_header.startswith("Bearer "):
             token = auth_header[7:].strip()
-            return BearerToken.verify(self, token)
+        else:
+            token = self._debug_access_token()
+        return BearerToken.verify(self, token) if token else None
+
+    def _debug_enabled(self: Any) -> bool:
+        """True when the app runs in DEBUG mode."""
+        app_ref = self.environ.get("asok.app")
+        return bool(app_ref and app_ref.config.get("DEBUG"))
+
+    def _debug_access_token(self: Any) -> Optional[str]:
+        """DEBUG-only Bearer token fallback from the query string or JSON body.
+
+        Enables the interactive API docs to authenticate; returns ``None``
+        (so it is ignored) whenever ``DEBUG`` is off.
+        """
+        if not self._debug_enabled():
+            return None
+        token = self.args.get("access_token")
+        if token:
+            return token
+        body = getattr(self, "json_body", None)
+        if isinstance(body, dict):
+            return body.get("access_token")
         return None
 
     def _resolve_user_id_from_session(self: Any) -> Optional[Any]:

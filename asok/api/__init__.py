@@ -186,8 +186,10 @@ def _serve_static_asset(request: Request, path: str) -> Optional[bytes]:
 
 
 def _is_docs_access_denied(app: Asok, request: Request) -> bool:
+    # Only a callable acts as an authorization hook. A falsy or non-callable
+    # value (e.g. OPENAPI_AUTHORIZE = False) means "no restriction", not a crash.
     auth_hook = app.config.get("DOCS_AUTHORIZE", app.config.get("OPENAPI_AUTHORIZE"))
-    if auth_hook is not None and not auth_hook(request):
+    if callable(auth_hook) and not auth_hook(request):
         return True
     return False
 

@@ -502,10 +502,12 @@ class BearerToken:
         if not expires_in:
             _warn_permanent_bearer_token(request)
         exp = int(time.time() + expires_in) if expires_in else 0
-        payload = f"bearer|{user_id}|{exp}"
-        tenant = get_tenant_key()
-        if tenant:
-            payload += f"|{tenant}"
+        tenant = get_tenant_key() or ""
+        # jti : identifiant aléatoire rendant chaque token unique (deux tokens
+        # pour le même user/exp diffèrent), ce qui permet une révocation précise
+        # côté application. stdlib uniquement (aucune dépendance).
+        jti = secrets.token_urlsafe(8)
+        payload = f"bearer|{user_id}|{exp}|{tenant}|{jti}"
         return request._sign(payload)
 
     @staticmethod
@@ -515,13 +517,22 @@ class BearerToken:
         return payload[len("bearer|") :] if payload.startswith("bearer|") else payload
 
     @staticmethod
+    def _tenant_from_parts(parts: list) -> Optional[str]:
+        # Legacy (< 0.8.3) : user_id|exp[|tenant].
+        # Depuis 0.8.3    : user_id|exp|tenant|jti (tenant peut être vide ;
+        #                   le jti n'est pas relu, il rend juste le token unique).
+        return (parts[2] or None) if len(parts) >= 3 else None
+
+    @staticmethod
     def _parse_payload(payload: str) -> tuple[Optional[str], int, Optional[str]]:
         clean = BearerToken._strip_bearer_prefix(payload)
         if not clean:
             return None, 0, None
-        user_id, exp_str, *rest = clean.split("|", 2)
+        parts = clean.split("|")
+        if len(parts) < 2:
+            return None, 0, None
         try:
-            return user_id, int(exp_str), rest[0] if rest else None
+            return parts[0], int(parts[1]), BearerToken._tenant_from_parts(parts)
         except ValueError:
             return None, 0, None
 

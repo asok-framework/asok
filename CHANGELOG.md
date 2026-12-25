@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.8.3 (2026-12-24)
+
+Many settings were ignored, without any message, when they were written in `.env`. They now work there.
+
+### Before you upgrade
+
+**Read your `.env` again:** lines that had no effect until now are applied after the upgrade. Check these first:
+
+- **`ALLOWED_HOSTS`** must contain every domain of your site, such as `example.com,www.example.com`. A missing one makes forms fail on that domain. The value `localhost,127.0.0.1`, which `asok build` used to write, is ignored in production with a warning: replace it with your domain.
+- **`RATE_LIMIT`** and **`RATE_LIMIT_PER_MINUTE`**
+- **`GRAPHQL_ENABLED`** and the other `GRAPHQL_*` settings
+- **`CSP_UNSAFE_EVAL=true`** now really allows `eval()` in the browser. Remove it if you do not need it.
+
+Settings made in `wsgi.py` still win over `.env`.
+
+### Added
+
+- **The interactive API docs can now test authenticated routes.** In DEBUG only, a Bearer token may be passed to the `/docs` "Try it out" sandbox as an `access_token` query parameter (GET) or JSON body field (POST/PUT/PATCH); Asok promotes it to the `Authorization` header internally so `request.user` resolves. Previously the docs UI could not reach `request.user`-protected endpoints because it cannot set custom request headers. Ignored in production (a token in a query string must never be honored there).
+- **Bearer tokens now carry a random `jti`** so two tokens issued for the same user in the same second are no longer byte-identical. This lets applications implement precise per-token revocation (e.g. a logout blacklist) without one token's revocation affecting another. Backward compatible: tokens issued before 0.8.3 still verify. Uses only the standard library.
+
+### Fixed
+
+- **Settings in `.env`:** these are now read: `ALLOWED_HOSTS`, `ALLOW_WEBSOCKET_NO_ORIGIN`, `API_DESCRIPTION`, `API_LOGO`, `API_TITLE`, `APP_URL`, `CSP_REPORT_URI`, `CSP_STRICT_STYLES`, `DATABASE_BACKUP_ENABLED`, `DOCS_PATH`, `GRAPHQL_ENABLED`, `GRAPHQL_MAX_COMPLEXITY`, `GRAPHQL_MAX_DEPTH`, `GRAPHQL_PATH`, `GRAPHQL_PLAYGROUND`, `MAGIC_LINK_TTL`, `OPENAPI_PATH`, `PROJECT_NAME`, `RATE_LIMIT`, `RATE_LIMIT_PER_MINUTE`, `SITE_LOGO`, `STRICT_CSRF_PORT` and `VERSION`.
+- **`HTML_MINIFY=false`** and **`GRAPHQL_DISABLE_INTROSPECTION=false`** in `.env` did the opposite of what they say.
+- **Typing errors:** a value that is neither true nor false, such as `CSRF=ture` or an empty one, is ignored with a warning. It used to mean "false", and could turn a protection off.
+- **`CSP_UNSAFE_EVAL`** had no effect.
+- **`asok build`** no longer writes `ALLOWED_HOSTS=localhost,127.0.0.1` in `.env.production`.
+- **`OPENAPI_AUTHORIZE` / `DOCS_AUTHORIZE` set to a non-callable** (e.g. `False`) no longer crashes `/docs` with `TypeError: 'bool' object is not callable`. Only a callable is treated as an authorization hook; any other value (including `False`) means "no restriction".
+- **Accessibility of the built-in `/docs` and admin pages:** the `/docs` version label now meets WCAG AA contrast (was rendered at `opacity: 0.5`), operation sub-headings use `h3` so the outline no longer skips a level after the `h2` section titles, and the admin profile's password-help sentence no longer inherits the wide letter-spacing meant for its uppercase section label.
+
 ## 0.8.2 (2026-12-19)
 
 Security and bug-fix release. **Upgrading is recommended for every production site**, most of all if your templates use macros (`{% macro %}`), imported ones included: see the first item under *Security*.

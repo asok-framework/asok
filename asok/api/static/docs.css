@@ -422,7 +422,7 @@ h4 {
 }
 
 /* Section Typography */
-.detail-section h4 {
+.detail-section h3 {
   font-size: 0.75rem;
   text-transform: uppercase;
   color: var(--fg-3);
@@ -431,7 +431,7 @@ h4 {
   margin-top: 32px;
 }
 
-.detail-section h4:first-child {
+.detail-section h3:first-child {
   margin-top: 0;
 }
 

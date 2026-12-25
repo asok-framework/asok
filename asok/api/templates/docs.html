@@ -110,7 +110,7 @@
 
         <main class="docs-content">
             <header class="docs-topbar">
-                <div class="topbar-title">{{ api_title }} <small style="opacity: 0.5; font-weight: 400; font-size: 0.8rem; margin-left: 8px;">v{{ spec.info.version }}</small></div>
+                <div class="topbar-title">{{ api_title }} <small style="color: var(--fg-2); font-weight: 500; font-size: 0.8rem; margin-left: 8px;">v{{ spec.info.version }}</small></div>
                 <div class="topbar-actions">
                     <div class="theme-toggle" onclick="toggleTheme()" title="Toggle Theme">
                         <svg class="icon-sun" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
@@ -152,7 +152,7 @@
 
                                     <div class="detail-section">
                                         {% if item.op.parameters %}
-                                            <h4>Parameters</h4>
+                                            <h3>Parameters</h3>
                                             <div class="table-wrap">
                                                 <table>
                                                     <thead>
@@ -173,11 +173,11 @@
                                         {% endif %}
 
                                         {% if item.op._input_schema %}
-                                            <h4 style="margin-top: 0;">Request Body</h4>
+                                            <h3 style="margin-top: 0;">Request Body</h3>
                                             <pre>{{ spec.components.schemas[item.op._input_schema]|dump(indent=2) }}</pre>
                                         {% endif %}
 
-                                        <h4>Responses</h4>
+                                        <h3>Responses</h3>
                                         <div class="table-wrap">
                                             <table>
                                                 <thead>

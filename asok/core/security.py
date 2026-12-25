@@ -276,6 +276,8 @@ class SecurityMixin:
         script_src = ["'self'"]
         if nonce:
             script_src.extend([f"'nonce-{nonce}'", "'strict-dynamic'"])
+        if self.config.get("CSP_UNSAFE_EVAL"):
+            script_src.append("'unsafe-eval'")
         directives["script-src"] = script_src
 
     def _is_strict_styles(self) -> bool:

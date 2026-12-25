@@ -494,7 +494,9 @@ def _write_production_env(build_root: str) -> None:
         f.write("DEBUG=false\n")
         f.write("ASOK_BUILD=true\n")
         f.write(f"SECRET_KEY={secrets.token_urlsafe(48)}\n")
-        f.write("ALLOWED_HOSTS=localhost,127.0.0.1\n")
+        f.write("# Set these two to your real domain:\n")
+        f.write("# APP_URL=https://example.com\n")
+        f.write("# ALLOWED_HOSTS=example.com,www.example.com\n")
         f.write("IMAGE_OPTIMIZATION=true\n")
 
 

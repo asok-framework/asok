@@ -39,6 +39,60 @@ from .wsgi import WSGIMixin
 logger = logging.getLogger("asok.core")
 
 
+# Settings read from the environment whose default value, absent or None, does not
+# tell their type. Hooks and dictionaries can only be set in code.
+_ENV_SETTING_TYPES: dict[str, type] = {
+    "ALLOWED_HOSTS": list,
+    "ALLOW_WEBSOCKET_NO_ORIGIN": bool,
+    "API_DESCRIPTION": str,
+    "API_LOGO": str,
+    "API_TITLE": str,
+    "APP_URL": str,
+    "CSP_REPORT_URI": str,
+    "CSP_STRICT_STYLES": bool,
+    "DATABASE_BACKUP_ENABLED": bool,
+    "DOCS_PATH": str,
+    "GRAPHQL_DISABLE_INTROSPECTION": bool,
+    "GRAPHQL_ENABLED": bool,
+    "GRAPHQL_MAX_COMPLEXITY": int,
+    "GRAPHQL_MAX_DEPTH": int,
+    "GRAPHQL_PATH": str,
+    "GRAPHQL_PLAYGROUND": bool,
+    "HTML_MINIFY": bool,
+    "MAGIC_LINK_TTL": int,
+    "OPENAPI_PATH": str,
+    "PROJECT_NAME": str,
+    "RATE_LIMIT": bool,
+    "RATE_LIMIT_PER_MINUTE": int,
+    "SITE_LOGO": str,
+    "STRICT_CSRF_PORT": bool,
+    "TRUSTED_PROXIES": list,
+    "VERSION": str,
+}
+_ENV_BOOLEANS = {
+    **dict.fromkeys(("true", "1", "yes", "on"), True),
+    **dict.fromkeys(("false", "0", "no", "off"), False),
+}
+# Written by `asok build` up to 0.8.2, when this setting was not read from .env.
+_PLACEHOLDER_ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
+
+
+def _parse_env_list(value: str) -> Any:
+    items = [s.strip() for s in value.split(",") if s.strip()]
+    return "*" if items == ["*"] else items
+
+
+def _parse_env_value(value: str, kind: type) -> Any:
+    """Convert an environment value. Raises ValueError when it makes no sense."""
+    if kind is list:
+        return _parse_env_list(value)
+    if kind is bool:
+        if value.strip().lower() not in _ENV_BOOLEANS:
+            raise ValueError("expected true or false")
+        return _ENV_BOOLEANS[value.strip().lower()]
+    return int(value) if kind is int else value
+
+
 class Asok(
     RoutingMixin,
     SecurityMixin,
@@ -372,31 +426,32 @@ class Asok(
             )
 
     def _apply_env_overrides(self) -> None:
-        for key in list(self.config.keys()):
+        for key in dict.fromkeys([*self.config, *_ENV_SETTING_TYPES]):
             env_val = os.environ.get(f"ASOK_{key}", os.environ.get(key))
             if env_val is not None:
                 self._apply_env_override(key, env_val)
 
-    @staticmethod
-    def _parse_trusted_proxies_env(env_val: str) -> Any:
-        stripped = env_val.strip()
-        if stripped == "*":
-            return "*"
-        return [s.strip() for s in stripped.split(",") if s.strip()]
-
     def _apply_env_override(self, key: str, env_val: str) -> None:
-        current_val = self.config[key]
-        if key == "TRUSTED_PROXIES":
-            self.config[key] = self._parse_trusted_proxies_env(env_val)
-        elif isinstance(current_val, bool):
-            self.config[key] = env_val.lower() in ("true", "1", "yes", "on")
-        elif isinstance(current_val, int):
-            try:
-                self.config[key] = int(env_val)
-            except ValueError:
-                pass
-        else:
-            self.config[key] = env_val
+        kind = _ENV_SETTING_TYPES.get(key) or type(self.config.get(key))
+        try:
+            value = _parse_env_value(env_val, kind)
+        except ValueError:
+            # SECURITY: a typo must not turn a protection off.
+            logger.warning("%s=%r is not a valid value: ignored.", key, env_val)
+            return
+        if key == "ALLOWED_HOSTS" and self._is_placeholder_hosts(value):
+            return
+        self.config[key] = value
+
+    def _is_placeholder_hosts(self, hosts: Any) -> bool:
+        """Honouring the old placeholder would break the forms of a live site."""
+        if self.config.get("DEBUG") or hosts != _PLACEHOLDER_ALLOWED_HOSTS:
+            return False
+        logger.warning(
+            "ALLOWED_HOSTS=localhost,127.0.0.1 was written by `asok build` and is "
+            "ignored. Replace it with your domain, such as ALLOWED_HOSTS=example.com"
+        )
+        return True
 
     def _load_middlewares(self) -> None:
         # SECURITY: rate limiting must run before user middlewares.
